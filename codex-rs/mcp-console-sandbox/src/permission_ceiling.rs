@@ -109,16 +109,10 @@ impl PermissionCeiling {
             !self.is_active() || filesystem.kind != FileSystemSandboxKind::ExternalSandbox,
             "cannot enforce a sandbox permission ceiling with an external-sandbox filesystem policy"
         );
-        if self.network.deny_local_binding {
-            ensure!(
-                !cfg!(windows),
-                "Windows MXC cannot prohibit local socket binding for the sandbox permission ceiling"
-            );
-            ensure!(
-                proxy.is_none_or(|proxy| !proxy.allow_local_binding),
-                "the sandbox permission ceiling requires allowLocalBinding=false on the managed proxy"
-            );
-        }
+        ensure!(
+            !cfg!(windows) || !self.network.deny_local_binding,
+            "Windows MXC cannot prohibit local socket binding for the sandbox permission ceiling"
+        );
         if self.has_domain_filter() {
             ensure!(
                 !cfg!(windows) || (!network.is_enabled() && proxy.is_none()),
@@ -143,7 +137,13 @@ impl PermissionCeiling {
         use std::net::Ipv6Addr;
 
         if self.network.deny_local_binding {
-            policy.push_str("\n(deny network-bind network-inbound)\n");
+            // Seatbelt distinguishes address-qualified bind and inbound rules
+            // in the ordinary managed proxy profile from the unqualified rules.
+            policy.push_str(concat!(
+                "\n(deny network-bind network-inbound)\n",
+                "(deny network-bind network-inbound (local ip \"*:*\"))\n",
+                "(deny network-bind network-inbound (local unix-socket))\n",
+            ));
         }
         if self.has_domain_filter() {
             // The ordinary profile already permits the proxy. Deny outbound

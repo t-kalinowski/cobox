@@ -307,7 +307,10 @@ fn main() -> anyhow::Result<()> {
             }
             println!("bound\nproxy TCP endpoint only");
         }
-        "proxy-get" => {
+        "proxy-get" | "proxy-get-with-binding-denied" => {
+            if operation == "proxy-get-with-binding-denied" {
+                local_binding::check(/*denied*/ true)?;
+            }
             let url = args.next().context("URL")?;
             let address = std::env::var("HTTP_PROXY")?;
             let mut stream = TcpStream::connect(address.trim_start_matches("http://"))

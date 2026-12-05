@@ -182,15 +182,6 @@ fn unresolved_network_permissions_fail_before_target_start() {
             "{output:?}"
         );
     }
-    value["permission_ceiling"] = json!({"network":{"deny_local_binding":true}});
-    value["proxy"] = proxy_config();
-    let output = run(frame(&value), &[]);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("allowLocalBinding=false"),
-        "{output:?}"
-    );
 }
 
 #[test]
@@ -303,19 +294,64 @@ fn domain_filter_blocks_direct_host_loopback_with_local_binding_allowed() {
     assert_eq!(output.stdout, b"started\ndenied\n");
 }
 
+#[test]
+fn binding_ceiling_preserves_private_destinations_through_the_proxy() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}/", listener.local_addr().unwrap());
+    let response = serve_allowed_response(listener);
+    let mut value = fixture("proxy-get-with-binding-denied", &[&origin]);
+    value["proxy"] = proxy_config();
+    value["proxy"]["domains"] = json!({"*": "allow"});
+    value["permission_ceiling"] = json!({"network":{"deny_local_binding":true}});
+    #[cfg(target_os = "macos")]
+    {
+        value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
+    }
+    // The wildcard permits this private destination only with the ordinary
+    // proxy's private-network permission. The target cannot bind in either case.
+    value["proxy"]["allowLocalBinding"] = json!(false);
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output
+            .stdout
+            .starts_with(b"started\nbinding-denied\nHTTP/1.1 403"),
+        "{output:?}"
+    );
+    value["proxy"]["allowLocalBinding"] = json!(true);
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output
+            .stdout
+            .starts_with(b"started\nbinding-denied\nHTTP/1.1 200"),
+        "{output:?}"
+    );
+    assert!(output.stdout.ends_with(b"allowed"), "{output:?}");
+    response.join().unwrap();
+}
+
+fn serve_allowed_response(listener: TcpListener) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let (mut stream, _) = listener.accept().unwrap();
+        for line in std::io::BufReader::new(&stream).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nallowed")
+            .unwrap();
+    })
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn domain_filter_allows_matching_proxy_requests_and_local_binding() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let response = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0; 2048];
-        assert!(stream.read(&mut buf).unwrap() > 0);
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nallowed")
-            .unwrap();
-    });
+    let response = serve_allowed_response(listener);
     let mut value = fixture("proxy-get", &[&format!("http://{address}/")]);
     value["proxy"] = proxy_config();
     value["permission_ceiling"] = json!({"network":{"domains":{"allow_only":["127.0.0.1"]}}});

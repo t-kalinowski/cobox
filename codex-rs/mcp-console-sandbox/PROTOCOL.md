@@ -87,12 +87,12 @@ both lists.
 On Linux and macOS, send a managed proxy when filtering an enabled network.
 Disable upstream proxy routing and host Unix-socket grants on that proxy.
 For a restricted network without a proxy, the runner validates the patterns
-and leaves the network closed. `deny_local_binding` defaults to false. When it is true, any supplied
-proxy must also disable `allowLocalBinding`. The runner rejects inconsistent
-settings before starting the target.
+and leaves the network closed.
 
-A binding-only restriction preserves ordinary outbound networking on Linux and
-macOS. Linux denies `bind` and `listen` for the target after helper setup,
+`deny_local_binding` defaults to false. On Linux and macOS, setting it to true
+preserves ordinary outbound networking, including access through a managed proxy
+to private destinations allowed by its `allowLocalBinding` and domain rules.
+Linux denies `bind` and `listen` for the target after helper setup,
 including implicit binding through `listen`. The native filter also restricts
 `io_uring`. On macOS, the final Seatbelt rules prohibit binding and accepting
 connections after any application extension. When a domain filter is present,

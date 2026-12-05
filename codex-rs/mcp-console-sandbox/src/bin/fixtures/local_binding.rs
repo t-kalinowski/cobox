@@ -12,17 +12,29 @@ use std::time::Duration;
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let denied = args.next().context("binding expectation")? == "denied";
     let address = args.next().context("outbound address")?.parse()?;
+    check(denied)?;
+    TcpStream::connect_timeout(&address, Duration::from_secs(3))
+        .context("permitted outbound connection")?;
+    println!("connected");
+    Ok(())
+}
+
+pub fn check(denied: bool) -> Result<()> {
     println!("started");
     let bound = TcpListener::bind("127.0.0.1:0");
     let datagram = UdpSocket::bind("127.0.0.1:0");
     if denied {
         ensure!(
-            bound.err().and_then(|error| error.raw_os_error()) == Some(libc::EPERM),
-            "bind denial was not enforced"
+            bound.as_ref().err().and_then(|error| error.raw_os_error()) == Some(libc::EPERM),
+            "expected bind to be denied: {bound:?}"
         );
         ensure!(
-            datagram.err().and_then(|error| error.raw_os_error()) == Some(libc::EPERM),
-            "datagram bind denial was not enforced"
+            datagram
+                .as_ref()
+                .err()
+                .and_then(|error| error.raw_os_error())
+                == Some(libc::EPERM),
+            "expected datagram bind to be denied: {datagram:?}"
         );
     } else {
         bound.context("ordinary local binding")?;
@@ -43,8 +55,5 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         ensure!(listening == 0, "ordinary local listening");
     }
     println!("{}", if denied { "binding-denied" } else { "bound" });
-    TcpStream::connect_timeout(&address, Duration::from_secs(3))
-        .context("permitted outbound connection")?;
-    println!("connected");
     Ok(())
 }
