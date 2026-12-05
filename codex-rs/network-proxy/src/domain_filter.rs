@@ -1,7 +1,5 @@
 use crate::domain_matcher::DomainPatternSet;
-use crate::policy::compile_allowlist;
-use crate::policy::compile_denylist;
-use anyhow::Context;
+use crate::domain_matcher::GlobalWildcard;
 use anyhow::Result;
 
 /// An additional hostname check for one executor-local proxy. Each destination
@@ -19,11 +17,19 @@ impl NetworkProxyDomainFilter {
         }
         Ok(Some(Self {
             allowed_domains: allowed
-                .map(compile_allowlist)
-                .transpose()
-                .context("invalid domain allowlist in the sandbox permission ceiling")?,
-            denied_domains: compile_denylist(denied)
-                .context("invalid domain denylist in the sandbox permission ceiling")?,
+                .map(|patterns| {
+                    DomainPatternSet::new(
+                        patterns,
+                        GlobalWildcard::Allow,
+                        Some("sandbox permission ceiling network.domains.allow_only"),
+                    )
+                })
+                .transpose()?,
+            denied_domains: DomainPatternSet::new(
+                denied,
+                GlobalWildcard::Reject,
+                Some("sandbox permission ceiling network.domains.deny"),
+            )?,
         }))
     }
 }

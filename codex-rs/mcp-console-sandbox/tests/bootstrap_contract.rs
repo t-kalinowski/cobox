@@ -156,6 +156,42 @@ fn valid_bootstrap_launches_one_command() {
 }
 
 #[test]
+fn invalid_permission_ceiling_domains_report_only_field_index_and_reason() {
+    for (field, pattern, reason) in [
+        (
+            "allow_only",
+            "private{sample}.invalid",
+            "unsupported domain pattern syntax",
+        ),
+        (
+            "deny",
+            "private**sample.invalid",
+            "unsupported repeated wildcard",
+        ),
+        (
+            "deny",
+            "private[sample].invalid",
+            "brackets are only supported for IPv6 literals or [*]",
+        ),
+        ("allow_only", "*.", "domain pattern is empty"),
+        ("deny", "*", "unsupported global wildcard domain pattern"),
+    ] {
+        let mut value = request(&["/bin/echo", "launched"]);
+        value["permission_ceiling"]["network"]["domains"][field] =
+            json!(["earlier.example.invalid", pattern]);
+        let output = run(frame(&value), &[]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!(
+                "mcp-console-sandbox: sandbox permission ceiling network.domains.{field}[1]: {reason}\n"
+            )
+        );
+    }
+}
+
+#[test]
 fn binary_stdin_is_independent_of_bootstrap() {
     for size in [0, 1, 255, 4095, 4096, 8191, 8192, 65537, 1048576] {
         let sentinel: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();

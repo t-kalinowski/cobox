@@ -120,11 +120,11 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 pub(crate) fn compile_allowlist(patterns: &[String]) -> Result<DomainPatternSet> {
-    DomainPatternSet::new(patterns, GlobalWildcard::Allow)
+    DomainPatternSet::new(patterns, GlobalWildcard::Allow, None)
 }
 
 pub(crate) fn compile_denylist(patterns: &[String]) -> Result<DomainPatternSet> {
-    DomainPatternSet::new(patterns, GlobalWildcard::Reject)
+    DomainPatternSet::new(patterns, GlobalWildcard::Reject, None)
 }
 
 #[derive(Debug, Clone)]

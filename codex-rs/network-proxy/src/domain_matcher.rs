@@ -4,7 +4,7 @@
 //! Byte matching preserves the historical globset wildcard semantics.
 
 use anyhow::Result;
-use anyhow::bail;
+use anyhow::anyhow;
 use anyhow::ensure;
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -23,21 +23,35 @@ pub struct DomainPatternSet {
 }
 
 impl DomainPatternSet {
-    pub(crate) fn new(patterns: &[String], global_wildcard: GlobalWildcard) -> Result<Self> {
+    pub(crate) fn new(
+        patterns: &[String],
+        global_wildcard: GlobalWildcard,
+        private_field: Option<&str>,
+    ) -> Result<Self> {
         let mut compiled = Vec::new();
         let mut seen = HashSet::new();
-        for pattern in patterns {
+        for (index, pattern) in patterns.iter().enumerate() {
+            // For a private field, identify the entry without including its
+            // value in the error or its source chain.
+            let invalid = |reason: &str, detail: std::fmt::Arguments<'_>| match private_field {
+                Some(field) => anyhow!("{field}[{index}]: {reason}"),
+                None => anyhow!("{reason}{detail}"),
+            };
+            let invalid_pattern = |reason| invalid(reason, format_args!(": {pattern}"));
             if global_wildcard == GlobalWildcard::Reject
                 && is_global_wildcard_domain_pattern(pattern)
             {
-                bail!(
-                    "unsupported global wildcard domain pattern \"*\"; use exact hosts or scoped wildcards like *.example.com or **.example.com"
-                );
+                return Err(invalid(
+                    "unsupported global wildcard domain pattern",
+                    format_args!(
+                        " \"*\"; use exact hosts or scoped wildcards like *.example.com or **.example.com"
+                    ),
+                ));
             }
             let raw = pattern.trim();
             ensure!(
                 !raw.contains(['{', '}', '\\', '/']) && !raw.chars().any(char::is_whitespace),
-                "unsupported domain pattern syntax: {pattern}"
+                invalid_pattern("unsupported domain pattern syntax")
             );
             let host = raw
                 .strip_prefix("**.")
@@ -45,7 +59,7 @@ impl DomainPatternSet {
                 .unwrap_or(raw);
             ensure!(
                 !host.contains("**"),
-                "unsupported repeated wildcard: {pattern}"
+                invalid_pattern("unsupported repeated wildcard")
             );
             if host.contains(['[', ']']) {
                 let literal = host.strip_prefix('[').and_then(|s| s.split_once(']'));
@@ -58,7 +72,7 @@ impl DomainPatternSet {
                             && !suffix.contains(['[', ']'])
                             && (suffix.chars().all(|c| c == '.') || suffix.starts_with(':'))
                     }),
-                    "brackets are only supported for IPv6 literals or [*]: {pattern}"
+                    invalid_pattern("brackets are only supported for IPv6 literals or [*]")
                 );
             }
             let pattern = normalize_pattern(pattern);
@@ -72,7 +86,10 @@ impl DomainPatternSet {
                 if !seen.insert(candidate.clone()) {
                     continue;
                 }
-                ensure!(!candidate.is_empty(), "domain pattern is empty");
+                ensure!(
+                    !candidate.is_empty(),
+                    invalid("domain pattern is empty", format_args!(""))
+                );
                 compiled.push(candidate.into_bytes());
             }
         }
