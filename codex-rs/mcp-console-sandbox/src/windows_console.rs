@@ -121,7 +121,7 @@ pub(crate) fn run() -> Result<i32> {
         })
         .transpose()?;
     crate::windows_target::materialize_tmpdir(&mut filesystem, &request.environment)?;
-    request.permission_ceiling.apply_filesystem(
+    let ceiling = request.permission_ceiling.apply_filesystem(
         &mut filesystem,
         &request.cwd,
         &workspace,
@@ -150,7 +150,8 @@ pub(crate) fn run() -> Result<i32> {
             });
             let target_environment =
                 crate::windows_target::encode(request.command, request.environment)?;
-            let mut prepared = SandboxManager::default().transform(SandboxTransformRequest {
+            let manager = SandboxManager::default().with_windows_deny_write(ceiling.deny_write);
+            let mut prepared = manager.transform(SandboxTransformRequest {
                 command: SandboxCommand {
                     program: executable.clone().into_os_string(),
                     args: vec![crate::windows_target::ARG1.to_owned()],

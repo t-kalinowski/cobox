@@ -87,14 +87,12 @@ pub async fn prepare(
             );
         }
     }
-    let denied_paths = request.permission_ceiling.apply_filesystem(
+    let filesystem_ceiling = request.permission_ceiling.apply_filesystem(
         &mut filesystem,
         &request.cwd,
         request.workspace.as_ref().unwrap_or(&request.cwd),
         storage.map(|storage| storage.root.as_path()),
     )?;
-    #[cfg(not(target_os = "macos"))]
-    let _ = denied_paths;
     let permissions = PermissionProfile::from_runtime_permissions(&filesystem, network);
     let manager = SandboxManager::default();
     // Managed launches require native init for target setup and retirement,
@@ -228,11 +226,21 @@ pub async fn prepare(
         }
         // Final denies come after all trusted application/native additions.
         // Use parameters so literal path bytes never become Scheme source.
-        for (index, path) in denied_paths.iter().enumerate() {
+        let restrictions = filesystem_ceiling
+            .deny
+            .iter()
+            .map(|path| ("file-read* file-write*", path))
+            .chain(
+                filesystem_ceiling
+                    .deny_write
+                    .iter()
+                    .map(|path| ("file-write*", path)),
+            );
+        for (index, (operations, path)) in restrictions.enumerate() {
             let key = format!("RUNNER_CEILING_DENY_{index}");
             profile.parameters.push((key.clone(), path.to_path_buf()));
             profile.policy.push_str(&format!(
-                "\n(deny file-read* file-write* (subpath (param \"{key}\")))\n"
+                "\n(deny {operations} (subpath (param \"{key}\")))\n"
             ));
             for (depth, ancestor) in path.as_path().ancestors().enumerate() {
                 let key = format!("RUNNER_CEILING_ANCESTOR_{index}_{depth}");
@@ -240,7 +248,10 @@ pub async fn prepare(
                     .parameters
                     .push((key.clone(), ancestor.to_path_buf()));
                 profile.policy.push_str(&format!(
-                    "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param \"{key}\"))))\n"
+                    "(deny file-write-unlink (literal (param \"{key}\")))\n"
+                ));
+                profile.policy.push_str(&format!(
+                    "(deny file-write-create (require-all (vnode-type SYMLINK) (literal (param \"{key}\"))))\n"
                 ));
             }
         }
@@ -314,8 +325,11 @@ pub async fn prepare(
             windows_sandbox_level: WindowsSandboxLevel::Disabled,
         })?;
         let mut command = Command::new(&native.command[0]);
+        command.args(["--target-setup-fd", &setup_fd.to_string()]);
+        for path in &filesystem_ceiling.deny_write {
+            command.arg("--deny-write").arg(path.as_path());
+        }
         command
-            .args(["--target-setup-fd", &setup_fd.to_string()])
             .args(&native.command[1..])
             .env_clear()
             .envs(native.env);

@@ -140,6 +140,10 @@ pub struct LinuxSandboxCommand {
     #[arg(long = "stdin-fd", hide = true)]
     pub stdin_fd: Option<libc::c_int>,
 
+    /// Subtractive path restrictions selected by the native runner.
+    #[arg(long = "deny-write", hide = true, requires = "target_setup_fd")]
+    pub deny_write: Vec<PathBuf>,
+
     /// Native execution gate used only by run_main_with_target_setup callers.
     #[arg(long = "target-setup-fd", hide = true)]
     pub target_setup_fd: Option<libc::c_int>,
@@ -189,6 +193,7 @@ pub(crate) fn run_main_with_target_setup(
         verify_fd_mounts,
         stdin_fd,
         target_setup_fd,
+        deny_write,
         no_proc,
         inherit_pid_namespace,
         command,
@@ -348,14 +353,16 @@ pub(crate) fn run_main_with_target_setup(
         } else {
             (None, Vec::new())
         };
+        let restricted_filesystem =
+            !file_system_sandbox_policy.has_full_disk_write_access() || !deny_write.is_empty();
         let options = BwrapOptions {
+            deny_write: &deny_write,
             mount_proc: !no_proc && !inherit_pid_namespace,
             inherit_pid_namespace,
             require_process_isolation: target_setup_fd.is_some(),
             network_mode: bwrap_network_mode(network_sandbox_policy, allow_network_for_proxy),
-            mask_wsl_interop: !file_system_sandbox_policy.has_full_disk_write_access()
-                && Path::new(WSL_INTEROP_DIR).is_dir(),
-            mask_wslg_distro: (!file_system_sandbox_policy.has_full_disk_write_access()
+            mask_wsl_interop: restricted_filesystem && Path::new(WSL_INTEROP_DIR).is_dir(),
+            mask_wslg_distro: (restricted_filesystem
                 || !file_system_sandbox_policy
                     .get_unreadable_globs_with_cwd(&sandbox_policy_cwd)
                     .is_empty())
@@ -471,7 +478,7 @@ fn run_bwrap_with_proc_fallback(
     sandbox_policy_cwd: &Path,
     command_cwd: Option<&Path>,
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    mut options: BwrapOptions,
+    mut options: BwrapOptions<'_>,
     inner: Vec<String>,
     proxy_controls: Vec<File>,
 ) -> ! {
@@ -520,7 +527,7 @@ fn build_bwrap_argv(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
     command_cwd: &Path,
-    options: BwrapOptions,
+    options: BwrapOptions<'_>,
 ) -> CodexResult<crate::bwrap::BwrapArgs> {
     let bwrap_args = create_bwrap_command_args(
         inner,
@@ -585,13 +592,13 @@ fn current_process_argv0() -> String {
     }
 }
 
-fn preflight_proc_mount_support(options: BwrapOptions) -> CodexResult<bool> {
+fn preflight_proc_mount_support(options: BwrapOptions<'_>) -> CodexResult<bool> {
     let preflight_argv = build_preflight_bwrap_argv(options)?;
     let stderr = run_bwrap_in_child_capture_stderr(preflight_argv);
     Ok(!is_proc_mount_failure(stderr.as_str()))
 }
 
-fn build_preflight_bwrap_argv(options: BwrapOptions) -> CodexResult<crate::bwrap::BwrapArgs> {
+fn build_preflight_bwrap_argv(options: BwrapOptions<'_>) -> CodexResult<crate::bwrap::BwrapArgs> {
     let file_system_sandbox_policy =
         FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
             path: FileSystemPath::Special {
@@ -609,6 +616,7 @@ fn build_preflight_bwrap_argv(options: BwrapOptions) -> CodexResult<crate::bwrap
         BwrapOptions {
             mount_proc: true,
             // The alias check must see the same WSL masks as the main sandbox.
+            deny_write: &[],
             ..options
         },
     )

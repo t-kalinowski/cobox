@@ -1,0 +1,223 @@
+use super::*;
+use pretty_assertions::assert_eq;
+
+#[test]
+fn write_ceiling_retains_the_directory_containing_a_protected_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let parent = root.join("documents");
+    let record = parent.join("record");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::write(&record, "original").unwrap();
+    let mut value = request(&[
+        "/bin/sh",
+        "-ec",
+        "test \"$(cat documents/record)\" = original; echo permitted > documents/notes; if mv documents archive 2>/dev/null; then exit 31; fi",
+    ]);
+    value["cwd"] = json!(root);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":root},"access":"write"}));
+    value["permission_ceiling"] = json!({"filesystem":{"deny_write":[record]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(parent.join("notes")).unwrap(),
+        "permitted\n"
+    );
+}
+
+#[test]
+fn write_ceiling_preserves_reads_and_subtracts_nested_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let protected = root.join("protected");
+    let nested = protected.join("nested");
+    let hidden = protected.join("hidden");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(&hidden).unwrap();
+    std::fs::write(nested.join("record"), "original").unwrap();
+    std::fs::write(hidden.join("record"), "private").unwrap();
+    std::fs::write(protected.join("secret"), "private").unwrap();
+    let mut value = request(&[
+        "/bin/sh",
+        "-ec",
+        r#"
+        test "$(cat protected/nested/record)" = original
+        if (echo changed > protected/nested/record) 2>/dev/null; then exit 31; fi
+        if (echo new > protected/nested/new) 2>/dev/null; then exit 32; fi
+        if cat protected/hidden/record 2>/dev/null; then exit 33; fi
+        if (echo new > future) 2>/dev/null; then exit 34; fi
+        if cat protected/secret 2>/dev/null; then exit 35; fi
+        echo permitted > public
+        "#,
+    ]);
+    value["cwd"] = json!(root);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":root},"access":"write"}),
+            json!({"path":{"type":"path","path":nested},"access":"write"}),
+            json!({"path":{"type":"path","path":hidden},"access":"deny"}),
+        ]);
+    value["permission_ceiling"] = json!({"filesystem":{
+        "deny_write":[protected, root.join("future")], "deny":[protected.join("secret")]
+    }});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("record")).unwrap(),
+        "original"
+    );
+    assert!(!root.join("future").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("public")).unwrap(),
+        "permitted\n"
+    );
+}
+
+#[test]
+fn write_ceiling_restricts_an_unrestricted_filesystem_through_a_path_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let protected = root.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    std::fs::write(protected.join("record"), "original").unwrap();
+    std::os::unix::fs::symlink(&protected, root.join("alias")).unwrap();
+    let mut value = request(&[
+        "/bin/sh",
+        "-ec",
+        "test \"$(cat alias/record)\" = original; if (echo changed > protected/record) 2>/dev/null; then exit 31; fi; echo permitted > public",
+    ]);
+    value["cwd"] = json!(root);
+    value["network"] = json!("enabled");
+    value["filesystem"] = json!({"kind":"unrestricted"});
+    value["permission_ceiling"] = json!({"filesystem":{"deny_write":[protected]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(protected.join("record")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("public")).unwrap(),
+        "permitted\n"
+    );
+}
+
+#[test]
+fn write_ceiling_rejects_linux_virtual_mounts_before_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("devices");
+    std::os::unix::fs::symlink("/dev", &alias).unwrap();
+    for path in [Path::new("/proc"), Path::new("/"), &alias.join("shm")] {
+        let mut value = request(&["/bin/echo", "target started"]);
+        value["network"] = json!("enabled");
+        value["permission_ceiling"] = json!({"filesystem":{"deny_write":[path]}});
+        let output = run(frame(&value), &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Linux /dev or /proc mount"), "{output:?}");
+        assert!(
+            !stderr.contains("devices/shm") && !stderr.contains("/dev/shm"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn write_ceiling_preserves_a_granted_child_of_an_unreadable_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let hidden = root.join("hidden");
+    let visible = hidden.join("visible");
+    std::fs::create_dir_all(&visible).unwrap();
+    std::fs::write(visible.join("record"), "original").unwrap();
+    std::fs::write(hidden.join("private"), "private").unwrap();
+    let mut value = request(&[
+        "/bin/sh",
+        "-ec",
+        r#"
+        test "$(cat hidden/visible/record)" = original
+        if (echo new > hidden/visible/new) 2>/dev/null; then exit 31; fi
+        if cat hidden/private 2>/dev/null; then exit 32; fi
+        "#,
+    ]);
+    value["cwd"] = json!(root);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":hidden},"access":"deny"}),
+            json!({"path":{"type":"path","path":visible},"access":"write"}),
+        ]);
+    value["permission_ceiling"] = json!({"filesystem":{"deny_write":[hidden]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!visible.join("new").exists());
+}
+
+#[test]
+fn write_ceiling_masks_the_first_missing_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for existing_parent in [false, true] {
+        let output = root.join("output");
+        if existing_parent {
+            std::fs::create_dir(&output).unwrap();
+        }
+        let mut value = request(&[
+            "/bin/sh",
+            "-ec",
+            "if mkdir -p output/private 2>/dev/null; then exit 31; fi; mkdir -p output/public",
+        ]);
+        value["cwd"] = json!(root);
+        value["network"] = json!("enabled");
+        value["filesystem"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":{"type":"path","path":root},"access":"write"}));
+        value["permission_ceiling"] = json!({"filesystem":{"deny_write":[output.join("private")]}});
+        let result = run(frame(&value), &[]);
+        assert_eq!(result.status.success(), existing_parent, "{result:?}");
+        assert_eq!(output.join("public").is_dir(), existing_parent);
+        assert!(!output.join("private").exists());
+    }
+}
+
+#[test]
+fn write_ceiling_does_not_grant_reads_below_ordinary_denies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let hidden = root.join("hidden");
+    std::fs::create_dir(&hidden).unwrap();
+    let record = hidden.join("record");
+    std::fs::write(&record, "private").unwrap();
+    let mut value = request(&[
+        "/bin/sh",
+        "-ec",
+        "if cat hidden/record 2>/dev/null; then exit 31; fi; echo permitted > public",
+    ]);
+    value["cwd"] = json!(root);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":root},"access":"write"}),
+            json!({"path":{"type":"path","path":hidden},"access":"deny"}),
+        ]);
+    value["permission_ceiling"] = json!({"filesystem":{"deny_write":[record]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("public")).unwrap(),
+        "permitted\n"
+    );
+}

@@ -121,6 +121,8 @@ fn invalid_permission_ceiling_and_external_enforcement_fail_before_target_start(
         json!({"filesystem":{"deny":["relative/path"]}}),
         json!({"filesystem":{"deny":["/tmp/*.secret"]}}),
         json!({"filesystem":{"deny":["/tmp/parent/../child"]}}),
+        json!({"filesystem":{"deny_write":["relative/path"]}}),
+        json!({"filesystem":{"deny_write":["/tmp/parent/../child"]}}),
         json!({"network":{"deny_local_binding":null}}),
         json!({"filesystem":{"deny":["/tmp/secret"]},"unknown":true}),
     ] {
@@ -148,15 +150,83 @@ fn private_storage_cannot_reopen_a_denied_path() {
     let root = directory.path().canonicalize().unwrap();
     let mut value = request(&["/bin/echo", "launched"]);
     value["lifecycle"] = json!({"private_tmp":{"parent":root,"environment":["TMPDIR"]}});
-    value["permission_ceiling"] = json!({"filesystem":{"deny":[root]}});
+    for filesystem in [json!({"deny":[root]}), json!({"deny_write":[root]})] {
+        value["permission_ceiling"] = json!({"filesystem":filesystem});
+        let output = run(frame(&value), &[]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("permission ceiling conflicts with required private storage"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn write_ceiling_diagnostics_identify_the_rule_without_disclosing_its_path() {
+    let mut value = request(&["/bin/echo", "launched"]);
+    value["permission_ceiling"] =
+        json!({"filesystem":{"deny_write":["/valid","private-fixture-name"]}});
     let output = run(frame(&value), &[]);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("permission ceiling conflicts with required private storage"),
-        "{output:?}"
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("filesystem.deny_write[1]"), "{stderr}");
+    assert!(stderr.contains("absolute"), "{stderr}");
+    assert!(!stderr.contains("private-fixture-name"), "{stderr}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn write_ceiling_preserves_ordinary_reads_after_seatbelt_extensions() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let protected = root.join("protected");
+    let nested = protected.join("nested");
+    let alias = root.join("alias");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::os::unix::fs::symlink(&protected, root.join("intermediate")).unwrap();
+    std::os::unix::fs::symlink("intermediate", &alias).unwrap();
+    std::fs::write(nested.join("visible"), "fixture").unwrap();
+    std::fs::write(nested.join("hidden"), "private fixture").unwrap();
+    let mut value = request(&[
+        "/bin/sh",
+        "-c",
+        r#"
+set -eu
+test "$(cat protected/nested/visible)" = fixture
+test ! -w protected/nested/visible
+test ! -w alias/nested/visible
+test ! -r protected/nested/hidden
+mkdir future
+if mkdir future/child 2>/dev/null; then exit 1; fi
+echo sibling > writable
+"#,
+    ]);
+    value["network"] = json!("enabled");
+    value["cwd"] = json!(root);
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":root},"access":"write"}),
+            json!({"path":{"type":"path","path":nested},"access":"write"}),
+            json!({"path":{"type":"path","path":nested.join("hidden")},"access":"deny"}),
+        ]);
+    value["macos_seatbelt_profile_extension"] = json!(format!(
+        "(allow file-write* (subpath {}))",
+        serde_json::to_string(&root).unwrap()
+    ));
+    value["permission_ceiling"] =
+        json!({"filesystem":{"deny_write":[alias,root.join("future/child")]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("writable")).unwrap(),
+        "sibling\n"
     );
+    assert!(!root.join("future/child").exists());
 }
 
 #[test]

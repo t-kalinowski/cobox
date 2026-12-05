@@ -31,6 +31,14 @@ pub struct PermissionCeiling {
 #[serde(default, deny_unknown_fields)]
 struct FileSystemCeiling {
     deny: Vec<String>,
+    deny_write: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct ResolvedFilesystemCeiling {
+    #[cfg(target_os = "macos")]
+    pub deny: Vec<AbsolutePathBuf>,
+    pub deny_write: Vec<AbsolutePathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -49,14 +57,20 @@ struct DomainRules {
 
 impl PermissionCeiling {
     pub fn validate(&self) -> Result<()> {
-        for path in &self.filesystem.deny {
-            literal_absolute_path(path)?;
+        for (field, paths) in [
+            ("filesystem.deny", &self.filesystem.deny),
+            ("filesystem.deny_write", &self.filesystem.deny_write),
+        ] {
+            for (index, path) in paths.iter().enumerate() {
+                literal_absolute_path(field, index, path)?;
+            }
         }
         self.domain_filter().map(|_| ())
     }
 
     fn is_active(&self) -> bool {
         !self.filesystem.deny.is_empty()
+            || !self.filesystem.deny_write.is_empty()
             || self.has_domain_filter()
             || self.network.deny_local_binding
     }
@@ -172,50 +186,49 @@ impl PermissionCeiling {
         Ok(())
     }
 
-    /// Clamp concrete and symbolic grants, retaining broad grants with denied
-    /// holes. The returned spellings also supply final macOS deny rules.
+    /// Clamp full denies and pass both restrictions to the native enforcer.
+    /// A write ceiling never adds an ordinary read grant.
     pub fn apply_filesystem(
         &self,
         filesystem: &mut FileSystemSandboxPolicy,
         cwd: &AbsolutePathBuf,
         workspace: &AbsolutePathBuf,
         private_storage: Option<&Path>,
-    ) -> Result<Vec<AbsolutePathBuf>> {
-        if self.filesystem.deny.is_empty() {
-            return Ok(Vec::new());
+    ) -> Result<ResolvedFilesystemCeiling> {
+        if self.filesystem.deny.is_empty() && self.filesystem.deny_write.is_empty() {
+            return Ok(ResolvedFilesystemCeiling::default());
         }
         ensure!(
-            !filesystem
-                .entries
-                .iter()
-                .any(|entry| entry.access.can_read()
-                    && matches!(
-                        &entry.path,
-                        FileSystemPath::Special {
-                            value: FileSystemSpecialPath::Minimal
-                        }
-                    )),
+            self.filesystem.deny.is_empty()
+                || !filesystem
+                    .entries
+                    .iter()
+                    .any(|entry| entry.access.can_read()
+                        && matches!(
+                            &entry.path,
+                            FileSystemPath::Special {
+                                value: FileSystemSpecialPath::Minimal
+                            }
+                        )),
             "cannot enforce the filesystem permission ceiling with the minimal platform-default grant"
         );
-        let mut denied = Vec::new();
-        for value in &self.filesystem.deny {
-            for path in path_aliases(&literal_absolute_path(value)?)? {
-                if !denied.contains(&path) {
-                    denied.push(path);
-                }
-            }
-        }
+        let denied = resolve_ceiling_paths("filesystem.deny", &self.filesystem.deny, path_aliases)?;
+        let write_denied = resolve_ceiling_paths(
+            "filesystem.deny_write",
+            &self.filesystem.deny_write,
+            write_path_aliases,
+        )?;
         if let Some(storage) = private_storage {
             let storage = AbsolutePathBuf::from_absolute_path_checked(storage)?;
             ensure!(
-                !path_aliases(&storage)?
+                !path_aliases(&storage)?.iter().any(|path| denied
                     .iter()
-                    .any(|path| denied.iter().any(|deny| overlaps(path, deny))),
-                "the filesystem permission ceiling conflicts with required private storage: {}",
-                storage.display()
+                    .chain(&write_denied)
+                    .any(|deny| overlaps(path, deny))),
+                "the filesystem permission ceiling conflicts with required private storage"
             );
         }
-        if filesystem.kind == FileSystemSandboxKind::Unrestricted {
+        if !denied.is_empty() && filesystem.kind == FileSystemSandboxKind::Unrestricted {
             *filesystem = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
                 FileSystemPath::Special {
                     value: FileSystemSpecialPath::Root,
@@ -306,64 +319,88 @@ impl PermissionCeiling {
                 entries.push(concrete);
             }
         }
-        // Native mounts may rebind an alias's resolved target after an earlier
-        // deny mask. Give each retained grant the corresponding logical deny,
-        // so the backend reapplies it after that bind. Merely denying the real
-        // path leaves a hole when /alias -> /real is itself a writable root.
-        let mut projected = Vec::new();
-        for (logical, resolved) in grant_aliases {
-            for path in &denied {
-                if contains(&resolved, path) {
-                    // Component counts also handle Windows case variants; the
-                    // containment check above already used native case folding.
-                    let suffix: PathBuf = path
-                        .as_path()
-                        .components()
-                        .skip(resolved.as_path().components().count())
-                        .collect();
-                    projected.push(logical.join(suffix));
-                }
+        let deny = project_ceiling_paths(denied, &grant_aliases);
+        let mut deny_write = project_ceiling_paths(write_denied, &grant_aliases);
+        deny_write.retain(|path| !deny.iter().any(|full| contains(full, path)));
+        if !deny.is_empty() {
+            for path in &deny {
+                entries.push(FileSystemSandboxEntry::new(
+                    path.clone().into(),
+                    FileSystemAccessMode::Deny,
+                ));
             }
+            filesystem.entries = entries;
         }
-        denied.extend(projected);
-        // Redundant nested admin denies need only one native mask. Keep both
-        // logical and resolved aliases when neither contains the other.
-        let mut minimal = Vec::new();
-        for path in denied {
-            if minimal.iter().any(|parent| contains(parent, &path)) {
-                continue;
-            }
-            minimal.retain(|child| !contains(&path, child));
-            minimal.push(path);
-        }
-        for path in &minimal {
-            entries.push(FileSystemSandboxEntry::new(
-                path.clone().into(),
-                FileSystemAccessMode::Deny,
-            ));
-        }
-        filesystem.entries = entries;
-        Ok(minimal)
+        Ok(ResolvedFilesystemCeiling {
+            #[cfg(target_os = "macos")]
+            deny,
+            deny_write,
+        })
     }
 }
 
-fn literal_absolute_path(value: &str) -> Result<AbsolutePathBuf> {
+fn resolve_ceiling_paths(
+    field: &str,
+    values: &[String],
+    aliases: fn(&AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>>,
+) -> Result<Vec<AbsolutePathBuf>> {
+    let mut paths = Vec::new();
+    for (index, value) in values.iter().enumerate() {
+        let path = literal_absolute_path(field, index, value)?;
+        paths.extend(aliases(&path).with_context(|| format!("resolve {field}[{index}]"))?);
+    }
+    Ok(paths)
+}
+
+// Native mounts may rebind an alias's target after an earlier restriction.
+// Give each retained grant the corresponding restriction in its own namespace.
+fn project_ceiling_paths(
+    paths: Vec<AbsolutePathBuf>,
+    grant_aliases: &[(AbsolutePathBuf, AbsolutePathBuf)],
+) -> Vec<AbsolutePathBuf> {
+    let mut projected = Vec::new();
+    for (logical, resolved) in grant_aliases {
+        for path in &paths {
+            if contains(resolved, path) {
+                // Component counts preserve Windows case-insensitive containment.
+                let suffix: PathBuf = path
+                    .as_path()
+                    .components()
+                    .skip(resolved.as_path().components().count())
+                    .collect();
+                projected.push(logical.join(suffix));
+            }
+        }
+    }
+    let mut minimal = Vec::new();
+    for path in paths.into_iter().chain(projected) {
+        if minimal.iter().any(|parent| contains(parent, &path)) {
+            continue;
+        }
+        minimal.retain(|child| !contains(&path, child));
+        minimal.push(path);
+    }
+    minimal
+}
+
+fn literal_absolute_path(field: &str, index: usize, value: &str) -> Result<AbsolutePathBuf> {
     let path = Path::new(value);
     ensure!(
         path.is_absolute(),
-        "filesystem.deny in the sandbox permission ceiling requires absolute paths: {value}"
+        "{field}[{index}] in the sandbox permission ceiling must be an absolute path"
     );
     ensure!(
         !value.contains('\0') && !path.components().any(|part| matches!(part,
             Component::Normal(name) if name.to_string_lossy().contains(['*', '?', '[', ']', '{', '}'])
         )),
-        "filesystem.deny in the sandbox permission ceiling requires literal paths without wildcards: {value}"
+        "{field}[{index}] in the sandbox permission ceiling must be a literal path without wildcards"
     );
     ensure!(
         !path.components().any(|part| part == Component::ParentDir),
-        "filesystem.deny in the sandbox permission ceiling does not accept parent components: {value}"
+        "{field}[{index}] in the sandbox permission ceiling must not contain parent components"
     );
-    AbsolutePathBuf::from_absolute_path_checked(path).map_err(Into::into)
+    AbsolutePathBuf::from_absolute_path_checked(path)
+        .map_err(|_| anyhow::anyhow!("{field}[{index}] is an invalid native path"))
 }
 
 #[cfg(not(windows))]
@@ -412,6 +449,54 @@ fn path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
     } else {
         vec![path.clone(), resolved]
     })
+}
+
+#[cfg(windows)]
+fn write_path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
+    path_aliases(path).map_err(|_| anyhow::anyhow!("cannot resolve the native filesystem aliases"))
+}
+
+// Include every intermediate link name so the native backend can protect or
+// reject each mutable component, including when the final leaf is absent.
+#[cfg(unix)]
+fn write_path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
+    let mut paths = Vec::new();
+    let mut current = path.clone();
+    'resolve: loop {
+        ensure!(paths.len() < 40, "too many symbolic links");
+        paths.push(current.clone());
+        let mut component = PathBuf::new();
+        for part in current.as_path().components() {
+            component.push(part);
+            let target = match std::fs::read_link(&component) {
+                Ok(target) => target,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error).context("resolve filesystem.deny_write link"),
+            };
+            // A leading '..' is relative to the already resolved parent. An
+            // embedded '..' may follow another link inside the target, making
+            // lexical normalization ambiguous.
+            ensure!(
+                !target
+                    .components()
+                    .skip_while(|part| !matches!(part, Component::Normal(_)))
+                    .any(|part| part == Component::ParentDir),
+                "a symbolic link target contains an embedded parent component"
+            );
+            let parent = component.parent().context("symbolic link has no parent")?;
+            let suffix = current.as_path().strip_prefix(&component)?;
+            current = AbsolutePathBuf::from_absolute_path_checked(parent.join(target).join(suffix))
+                .map_err(|_| anyhow::anyhow!("invalid native symbolic link target"))?;
+            continue 'resolve;
+        }
+        let canonical = resolve_existing_prefix(&current, /*links*/ 0)
+            .map_err(|_| anyhow::anyhow!("cannot resolve the native filesystem path"))?;
+        if !paths.contains(&canonical) {
+            paths.push(canonical);
+        }
+        return Ok(paths);
+    }
 }
 
 /// Resolve existing aliases even when the final components are absent. A

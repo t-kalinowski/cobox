@@ -70,7 +70,9 @@ pub(crate) const WSLG_DISTRO_ROOT: &str = "/mnt/wslg/distro";
 
 /// Options that control how bubblewrap is invoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BwrapOptions {
+pub(crate) struct BwrapOptions<'a> {
+    /// Subtract writes from ordinary mounts without adding any readable root.
+    pub deny_write: &'a [PathBuf],
     /// Whether to mount a fresh `/proc`; disabled by `--no-proc` or mount fallback.
     pub mount_proc: bool,
     /// Explicitly reuse the caller's PID namespace instead of creating one.
@@ -92,9 +94,10 @@ pub(crate) struct BwrapOptions {
     pub glob_scan_max_depth: Option<usize>,
 }
 
-impl Default for BwrapOptions {
+impl Default for BwrapOptions<'_> {
     fn default() -> Self {
         Self {
+            deny_write: &[],
             mount_proc: true,
             inherit_pid_namespace: false,
             network_mode: BwrapNetworkMode::FullAccess,
@@ -260,13 +263,16 @@ pub(crate) fn create_bwrap_command_args(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
     command_cwd: &Path,
-    options: BwrapOptions,
+    options: BwrapOptions<'_>,
 ) -> Result<BwrapArgs> {
     let unreadable_globs =
         file_system_sandbox_policy.get_unreadable_globs_with_cwd(sandbox_policy_cwd);
     // Full disk write normally skips bwrap, but unreadable glob patterns still
     // need concrete bwrap masks for the matches expanded below.
-    if file_system_sandbox_policy.has_full_disk_write_access() && unreadable_globs.is_empty() {
+    if file_system_sandbox_policy.has_full_disk_write_access()
+        && unreadable_globs.is_empty()
+        && options.deny_write.is_empty()
+    {
         return if options.network_mode == BwrapNetworkMode::FullAccess
             && !options.require_process_isolation
         {
@@ -290,7 +296,10 @@ pub(crate) fn create_bwrap_command_args(
     )
 }
 
-fn create_bwrap_flags_full_filesystem(command: Vec<String>, options: BwrapOptions) -> BwrapArgs {
+fn create_bwrap_flags_full_filesystem(
+    command: Vec<String>,
+    options: BwrapOptions<'_>,
+) -> BwrapArgs {
     let mut args = vec![
         "--new-session".to_string(),
         "--die-with-parent".to_string(),
@@ -337,9 +346,16 @@ fn create_bwrap_flags(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
     command_cwd: &Path,
-    options: BwrapOptions,
+    options: BwrapOptions<'_>,
 ) -> Result<BwrapArgs> {
     if options.mask_wslg_distro {
+        for path in options.deny_write {
+            crate::wslg::ensure_supported_path(path).map_err(|_| {
+                CodexErr::Fatal(
+                    "filesystem.deny_write cannot select the WSLg distro alias".to_owned(),
+                )
+            })?;
+        }
         let granted_paths = file_system_sandbox_policy.entries.iter().flat_map(|entry| {
             FileSystemSandboxPolicy::restricted(vec![entry.clone()])
                 .get_readable_roots_with_cwd(sandbox_policy_cwd)
@@ -437,7 +453,7 @@ fn create_bwrap_flags(
 fn create_filesystem_args(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     cwd: &Path,
-    options: BwrapOptions,
+    options: BwrapOptions<'_>,
 ) -> Result<BwrapArgs> {
     let daemon_directory = codex_uds::prepare_shared_daemon_socket_directory()?;
     let daemon_directories = crate::daemon_mounts::daemon_socket_mask_paths(
@@ -457,13 +473,51 @@ fn create_filesystem_args(
         .collect::<Vec<_>>();
     if writable_roots.is_empty()
         && file_system_sandbox_policy.has_full_disk_write_access()
-        && !unreadable_globs.is_empty()
+        && (!unreadable_globs.is_empty() || !options.deny_write.is_empty())
     {
         writable_roots.push(WritableRoot {
             root: AbsolutePathBuf::from_absolute_path("/")?,
             read_only_subpaths: Vec::new(),
             protected_metadata_names: Vec::new(),
         });
+    }
+    let mut allowed_write_paths = Vec::with_capacity(writable_roots.len());
+    for writable_root in &writable_roots {
+        let root = writable_root.root.as_path();
+        allowed_write_paths.push(root.to_path_buf());
+        if let Some(target) = canonical_target_if_symlinked_path(root) {
+            allowed_write_paths.push(target);
+        }
+    }
+    // A write ceiling only subtracts from actual writable mounts. Adding ordinary
+    // Read entries would expose host data under a denied or ungranted ancestor.
+    for path in options.deny_write {
+        if [Path::new("/dev"), Path::new("/proc")]
+            .iter()
+            .any(|virtual_root| path.starts_with(virtual_root) || virtual_root.starts_with(path))
+        {
+            return Err(CodexErr::Fatal(
+                "filesystem.deny_write cannot cover the Linux /dev or /proc mount or its contents"
+                    .to_owned(),
+            ));
+        }
+        if first_writable_symlink_component_in_path(path, &allowed_write_paths).is_some() {
+            return Err(CodexErr::Fatal(
+                "filesystem.deny_write cannot cross a writable symbolic link on Linux".to_owned(),
+            ));
+        }
+        if !file_system_sandbox_policy.can_write_local_path_with_cwd(path, cwd) {
+            continue;
+        }
+        let path = AbsolutePathBuf::from_absolute_path(path)?;
+        for writable in &mut writable_roots {
+            if path != writable.root
+                && path.starts_with(&writable.root)
+                && !writable.read_only_subpaths.contains(&path)
+            {
+                writable.read_only_subpaths.push(path.clone());
+            }
+        }
     }
     let missing_auto_metadata_read_only_project_root_subpaths: HashSet<PathBuf> =
         file_system_sandbox_policy
@@ -616,14 +670,6 @@ fn create_filesystem_args(
         synthetic_mount_targets: Vec::new(),
         protected_create_targets: Vec::new(),
     };
-    let mut allowed_write_paths = Vec::with_capacity(writable_roots.len());
-    for writable_root in &writable_roots {
-        let root = writable_root.root.as_path();
-        allowed_write_paths.push(root.to_path_buf());
-        if let Some(target) = canonical_target_if_symlinked_path(root) {
-            allowed_write_paths.push(target);
-        }
-    }
     let unreadable_paths: HashSet<PathBuf> = unreadable_roots.iter().cloned().collect();
     let mut sorted_writable_roots = writable_roots;
     sorted_writable_roots.sort_by_key(|writable_root| path_depth(writable_root.root.as_path()));
@@ -702,7 +748,15 @@ fn create_filesystem_args(
         let redundant_root_alias =
             binds_file_system_root && root != Path::new("/") && mount_root == Path::new("/");
         if !redundant_root_alias {
-            bwrap_args.args.push("--bind".to_string());
+            // Keep narrower grants visible, even when they reopen an ordinary
+            // unreadable ancestor. The ceiling changes only their mount access.
+            let write_denied = options
+                .deny_write
+                .iter()
+                .any(|path| root.starts_with(path) || mount_root.starts_with(path));
+            bwrap_args
+                .args
+                .push(if write_denied { "--ro-bind" } else { "--bind" }.to_string());
             bwrap_args.args.push(path_to_string(mount_root));
             bwrap_args.args.push(path_to_string(mount_root));
             if mount_root == Path::new("/") {
@@ -715,6 +769,30 @@ fn create_filesystem_args(
                     "/dev/shm".to_string(),
                     "/dev/shm".to_string(),
                 ]);
+            }
+            // Keep the ceiling's path stable while leaving siblings writable.
+            // Bind existing writable parent directories before ordinary masks
+            // and read-only carveouts are reapplied to this root.
+            if !write_denied {
+                let mut parents = BTreeSet::new();
+                for path in options.deny_write {
+                    for parent in path.ancestors().skip(/*n*/ 1).take_while(|parent| {
+                        *parent != mount_root && parent.starts_with(mount_root)
+                    }) {
+                        if parent.is_dir()
+                            && file_system_sandbox_policy.can_write_local_path_with_cwd(parent, cwd)
+                        {
+                            parents.insert(parent);
+                        }
+                    }
+                }
+                for parent in parents {
+                    bwrap_args.args.extend([
+                        "--bind".to_owned(),
+                        path_to_string(parent),
+                        path_to_string(parent),
+                    ]);
+                }
             }
             append_daemon_socket_masks(&mut bwrap_args.args, mount_root, &daemon_directories)?;
         }

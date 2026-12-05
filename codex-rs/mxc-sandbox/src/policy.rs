@@ -345,7 +345,9 @@ pub(super) fn build_request(
     Ok(request)
 }
 
-fn normalize_policy(mut policy: ContainerPolicy) -> Result<ContainerPolicy, PolicyError> {
+pub(super) fn normalize_policy(
+    mut policy: ContainerPolicy,
+) -> Result<ContainerPolicy, PolicyError> {
     let mut logger = Logger::new(Mode::Buffer);
     if let Some(normalized) =
         normalize_object_conflicts(&policy, &mut logger).map_err(PolicyError::PolicyResolution)?

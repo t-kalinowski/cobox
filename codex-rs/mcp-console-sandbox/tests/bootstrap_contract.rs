@@ -33,6 +33,9 @@ mod startup;
 mod terminal;
 #[path = "transport/transport_tests.rs"]
 mod transport;
+#[cfg(target_os = "linux")]
+#[path = "policy/write_ceiling_tests.rs"]
+mod write_ceiling;
 
 use codex_utils_cargo_bin::cargo_bin;
 use pretty_assertions::assert_eq;

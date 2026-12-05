@@ -56,7 +56,10 @@ ordinary sandbox policy.
 ```jsonc
 {
   "permission_ceiling": {
-    "filesystem": {"deny": ["/home/user/client-data", "/home/user/.ssh"]},
+    "filesystem": {
+      "deny": ["/home/user/.ssh"],
+      "deny_write": ["/home/user/client-data"]
+    },
     "network": {
       "domains": {"allow_only": ["*.posit.co"], "deny": ["pastebin.com"]},
       "deny_local_binding": true
@@ -68,9 +71,12 @@ ordinary sandbox policy.
 Filesystem entries must be absolute native literal paths. Relative paths, `~`, `..`
 components, wildcard syntax, and unknown fields are rejected. Console owns path expansion.
 The runner resolves existing aliases, including symlinks with missing path tails,
-and applies the denies after profiles and private-storage grants. Narrower
-read/write entries are removed. Broad grants remain usable outside denied trees;
-an unrestricted filesystem becomes a root-write policy with denied holes.
+and applies both lists after profiles and private-storage grants. A path in `deny`
+blocks reads and writes throughout its subtree. A path in `deny_write` blocks
+writes throughout its subtree and preserves ordinary read permissions. Narrower
+writable grants also respect that ceiling. Broad grants remain usable outside
+the listed trees. An unrestricted filesystem with a full deny becomes a
+root-write policy with denied holes.
 Logical and resolved denied names are retained, and denies are projected through
 retained grant aliases so a later bind cannot reopen a masked physical subtree.
 An ordinary deny keeps its logical name and its resolved target wherever the
@@ -84,7 +90,20 @@ When an ordinary directory mask already covers a ceiling
 deny, Linux omits the redundant mount. If a narrower writable grant reopens
 the subtree, Linux installs the ceiling mask after that grant. Nested read-only
 grants retain the native setup behavior described below.
-A required private-storage tree overlapping a deny is a setup error.
+A required private-storage tree overlapping either list is a setup error.
+
+On macOS, Seatbelt applies both lists after application extensions and protects
+the path components that name each restricted subtree. Unix write ceilings
+resolve each link in a chain. A link target can start with `..`. The runner
+rejects a parent component after a named component within the same link target.
+On Linux, paths overlapping the kernel mounts at `/dev` or `/proc`
+(including `/`) cannot carry a write ceiling. Linux also rejects write ceilings
+that cross writable symbolic links or use the WSLg distro alias.
+On Windows, MXC holds existing writable ancestor directories in place until
+the workload retires. This also prevents other processes from renaming them.
+MXC rejects write ceilings that cross a reparse point or a missing writable
+directory. A missing leaf in an existing writable directory stays denied for
+that launch. The next launch resolves the path again.
 
 When a domain filter is present, each requested hostname must satisfy both
 the ordinary proxy policy and the filter. Within the filter, an omitted or null

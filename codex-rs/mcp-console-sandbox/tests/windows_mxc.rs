@@ -55,6 +55,134 @@ fn workspace_profile_reads_existing_metadata() -> Result<()> {
 }
 
 #[test]
+fn filesystem_write_ceiling_preserves_ordinary_reads_and_denies() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let protected = root.join("editable/protected");
+    let nested = protected.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    for name in ["readable", "ordinary-denied", "ceiling-denied"] {
+        std::fs::write(nested.join(name), name)?;
+    }
+    let unreadable = root.join("unreadable");
+    std::fs::create_dir(&unreadable)?;
+    std::fs::write(unreadable.join("note"), "note")?;
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$capped = $env:TEST_CAPPED -eq 'true'
+$editable = Join-Path (Get-Location) 'editable'
+$nested = Join-Path $editable 'protected/nested'
+$renamed = Join-Path (Get-Location) 'renamed'
+function Expect-Denied($operation) {
+    try { & $operation } catch [UnauthorizedAccessException] { return }
+    catch [IO.IOException] {
+        if (($_.Exception.HResult -band 0xffff) -eq 32) { return }
+        throw
+    }
+    throw 'expected access denied'
+}
+$readable = Join-Path $nested 'readable'
+if ([IO.File]::ReadAllText($readable) -ne 'readable') { throw 'read failed' }
+Expect-Denied { [IO.File]::ReadAllText((Join-Path $nested 'ordinary-denied')) }
+Expect-Denied { [IO.File]::ReadAllText((Join-Path (Get-Location) 'unreadable/note')) }
+$stronger = Join-Path $nested 'ceiling-denied'
+$absent = Join-Path (Get-Location) 'missing'
+if ($capped) {
+    Expect-Denied { [IO.File]::AppendAllText($readable, 'changed') }
+    Expect-Denied { [IO.File]::Delete($readable) }
+    Expect-Denied { [IO.File]::WriteAllText((Join-Path $nested 'new'), 'new') }
+    Expect-Denied { [IO.File]::ReadAllText($stronger) }
+    Expect-Denied { [IO.File]::WriteAllText($absent, 'new') }
+    Expect-Denied { [IO.Directory]::Move($editable, $renamed) }
+} else {
+    [IO.File]::WriteAllText($readable, 'readable')
+    [IO.File]::WriteAllText((Join-Path $nested 'new'), 'new')
+    [IO.File]::Delete((Join-Path $nested 'new'))
+    [IO.File]::WriteAllText($absent, 'new')
+    [IO.File]::Delete($absent)
+    if ([IO.File]::ReadAllText($stronger) -ne 'ceiling-denied') { throw 'read failed' }
+    [IO.Directory]::Move($editable, $renamed)
+    [IO.Directory]::Move($renamed, $editable)
+}
+[IO.File]::WriteAllText((Join-Path $editable 'sibling'), 'allowed')
+Write-Output 'access checked'
+"#;
+    for capped in [false, true] {
+        let mut policy = json!({"filesystem":{"kind":"restricted","entries":[
+            {"path":{"type":"special","value":{"kind":"root"}},"access":"read"},
+            {"path":{"type":"path","path":root},"access":"write"},
+            {"path":{"type":"path","path":nested},"access":"write"},
+            {"path":{"type":"path","path":nested.join("ordinary-denied")},"access":"deny"},
+            {"path":{"type":"path","path":unreadable},"access":"deny"}
+        ]},"network":"restricted"});
+        if capped {
+            policy["permission_ceiling"] = json!({"filesystem":{
+                "deny_write":[protected, unreadable.join("note"), root.join("missing")],
+                "deny":[nested.join("ceiling-denied")]
+            }});
+        }
+        let output = Command::new(cargo_bin("mcp-console-sandbox")?)
+            .current_dir(&root)
+            .env("CONSOLE_POLICY", policy.to_string())
+            .env("TEST_CAPPED", capped.to_string())
+            .args([
+                "--config-env",
+                "CONSOLE_POLICY",
+                "--",
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .output()?;
+        assert!(output.status.success(), "{capped}: {output:?}");
+        assert_eq!(output.stdout, b"access checked\r\n");
+        assert_eq!(std::fs::read(nested.join("readable"))?, b"readable");
+        assert_eq!(std::fs::read(root.join("editable/sibling"))?, b"allowed");
+        assert!(!root.join("missing").exists() && !nested.join("new").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn filesystem_write_ceiling_rejects_unstable_paths_before_launch() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    std::fs::create_dir(root.join("documents"))?;
+    let junction = Command::new("cmd.exe")
+        .current_dir(&root)
+        .args(["/d", "/c", "mklink", "/J", "private-alias", "documents"])
+        .output()?;
+    anyhow::ensure!(junction.status.success(), "create junction: {junction:?}");
+    for (path, reason) in [
+        ("private-alias", "reparse point"),
+        ("private-missing/note", "missing writable directory"),
+    ] {
+        let output = console(json!({
+            "extends":":workspace", "workspace":root, "network":"restricted",
+            "permission_ceiling":{"filesystem":{"deny_write":[root.join(path)]}}
+        }))?
+        .current_dir(&root)
+        .arg("echo launched")
+        .output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8(output.stderr)?;
+        assert!(diagnostic.contains("filesystem.deny_write"), "{diagnostic}");
+        assert!(diagnostic.contains(reason), "{diagnostic}");
+        assert!(!diagnostic.contains("private-"), "{diagnostic}");
+    }
+    Ok(())
+}
+
+#[test]
 fn short_directory_name_grants_the_same_write_as_its_long_name() -> Result<()> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStrExt;
