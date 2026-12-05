@@ -1,4 +1,4 @@
-//! Immutable launch ceilings. Apply after profiles and runner-owned grants.
+//! Enforce the permission ceiling after profiles and runner-owned grants.
 
 use anyhow::Context;
 use anyhow::Result;
@@ -22,32 +22,32 @@ use std::path::PathBuf;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Limits {
-    filesystem: FileSystemLimits,
-    network: NetworkLimits,
+pub struct PermissionCeiling {
+    filesystem: FileSystemCeiling,
+    network: NetworkCeiling,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct FileSystemLimits {
+struct FileSystemCeiling {
     deny: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct NetworkLimits {
-    domains: DomainLimits,
-    allow_local_binding: Option<bool>,
+struct NetworkCeiling {
+    domains: DomainRules,
+    deny_local_binding: bool,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct DomainLimits {
-    allow: Option<Vec<String>>,
+struct DomainRules {
+    allow_only: Option<Vec<String>>,
     deny: Vec<String>,
 }
 
-impl Limits {
+impl PermissionCeiling {
     pub fn validate(&self) -> Result<()> {
         for path in &self.filesystem.deny {
             literal_absolute_path(path)?;
@@ -57,12 +57,12 @@ impl Limits {
 
     fn is_active(&self) -> bool {
         !self.filesystem.deny.is_empty()
-            || self.has_domain_limits()
-            || self.network.allow_local_binding == Some(false)
+            || self.has_domain_filter()
+            || self.network.deny_local_binding
     }
 
-    fn has_domain_limits(&self) -> bool {
-        self.network.domains.allow.is_some() || !self.network.domains.deny.is_empty()
+    fn has_domain_filter(&self) -> bool {
+        self.network.domains.allow_only.is_some() || !self.network.domains.deny.is_empty()
     }
 
     #[cfg(windows)]
@@ -77,7 +77,7 @@ impl Limits {
             && self
                 .network
                 .domains
-                .allow
+                .allow_only
                 .as_ref()
                 .is_some_and(Vec::is_empty)
             && let Some(config) = proxy.take()
@@ -89,12 +89,12 @@ impl Limits {
 
     #[cfg(target_os = "linux")]
     pub fn denies_local_binding(&self) -> bool {
-        self.network.allow_local_binding == Some(false)
+        self.network.deny_local_binding
     }
 
     pub fn domain_filter(&self) -> Result<Option<NetworkProxyDomainFilter>> {
         NetworkProxyDomainFilter::compile(
-            self.network.domains.allow.as_deref(),
+            self.network.domains.allow_only.as_deref(),
             &self.network.domains.deny,
         )
     }
@@ -109,7 +109,7 @@ impl Limits {
             !self.is_active() || filesystem.kind != FileSystemSandboxKind::ExternalSandbox,
             "cannot enforce a sandbox permission ceiling with an external-sandbox filesystem policy"
         );
-        if self.network.allow_local_binding == Some(false) {
+        if self.network.deny_local_binding {
             ensure!(
                 !cfg!(windows),
                 "Windows MXC cannot prohibit local socket binding for the sandbox permission ceiling"
@@ -119,7 +119,7 @@ impl Limits {
                 "the sandbox permission ceiling requires allowLocalBinding=false on the managed proxy"
             );
         }
-        if self.has_domain_limits() {
+        if self.has_domain_filter() {
             ensure!(
                 !cfg!(windows) || (!network.is_enabled() && proxy.is_none()),
                 "Windows MXC requires restricted networking without a proxy to enforce the domain rules in the sandbox permission ceiling"
@@ -133,7 +133,7 @@ impl Limits {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn append_seatbelt_network_limits(
+    pub fn append_seatbelt_network_rules(
         &self,
         policy: &mut String,
         proxy_endpoints: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>)>,
@@ -142,10 +142,10 @@ impl Limits {
         use std::net::Ipv4Addr;
         use std::net::Ipv6Addr;
 
-        if self.network.allow_local_binding == Some(false) {
+        if self.network.deny_local_binding {
             policy.push_str("\n(deny network-bind network-inbound)\n");
         }
-        if self.has_domain_limits() {
+        if self.has_domain_filter() {
             // The ordinary profile already permits the proxy. Deny outbound
             // everywhere else after application extensions, including when
             // ordinary local binding permits other loopback connections.

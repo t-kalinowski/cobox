@@ -61,11 +61,13 @@ pub(crate) fn run() -> Result<i32> {
     );
     let (mut filesystem, network) = crate::profiles::resolve(&request)?;
     request
-        .limits
+        .permission_ceiling
         .validate_unused_proxy(network, &mut request.proxy)?;
-    request
-        .limits
-        .validate_resolved_policy(&filesystem, network, request.proxy.as_ref())?;
+    request.permission_ceiling.validate_resolved_policy(
+        &filesystem,
+        network,
+        request.proxy.as_ref(),
+    )?;
     let workspace = request.workspace.as_ref().unwrap_or(&request.cwd).clone();
     let permissions = PermissionProfile::from_runtime_permissions(&filesystem, network)
         .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&workspace));
@@ -119,7 +121,7 @@ pub(crate) fn run() -> Result<i32> {
         })
         .transpose()?;
     crate::windows_target::materialize_tmpdir(&mut filesystem, &request.environment)?;
-    request.limits.apply_filesystem(
+    request.permission_ceiling.apply_filesystem(
         &mut filesystem,
         &request.cwd,
         &workspace,

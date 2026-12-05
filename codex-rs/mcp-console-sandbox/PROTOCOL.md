@@ -47,19 +47,19 @@ Neither caller transport accepts later control messages or emits acknowledgments
 
 ### Sandbox permission ceiling
 
-Both transports accept an optional `limits` object. Console reads the launcher's
+Both transports accept an optional `permission_ceiling` object. Console reads the launcher's
 permission ceiling, selects the ordinary network and proxy settings, and sends
 the native restrictions that still need enforcement. This fragment shows the
-runner's wire representation. Omitting `limits` or supplying `{}` uses the
+runner's wire representation. Omitting `permission_ceiling` or supplying `{}` uses the
 ordinary sandbox policy.
 
 ```jsonc
 {
-  "limits": {
+  "permission_ceiling": {
     "filesystem": {"deny": ["/home/user/client-data", "/home/user/.ssh"]},
     "network": {
-      "domains": {"allow": ["*.posit.co"], "deny": ["pastebin.com"]},
-      "allow_local_binding": false
+      "domains": {"allow_only": ["*.posit.co"], "deny": ["pastebin.com"]},
+      "deny_local_binding": true
     }
   }
 }
@@ -79,15 +79,15 @@ collapsed to avoid Linux nested-mask setup failures. A required private-storage
 tree overlapping a deny is a setup error, with no fallback or target launch.
 
 When a domain filter is present, each requested hostname must satisfy both
-the ordinary proxy policy and the filter. Within the filter, an absent `allow`
-list adds no restriction, an empty list blocks every destination, and a matching
+the ordinary proxy policy and the filter. Within the filter, an omitted or null
+`allow_only` adds no restriction, an empty list blocks every destination, and a matching
 `deny` always wins. The proxy uses its ordinary hostname pattern syntax for
 both lists.
 
 On Linux and macOS, send a managed proxy when filtering an enabled network.
 Disable upstream proxy routing and host Unix-socket grants on that proxy.
 For a restricted network without a proxy, the runner validates the patterns
-and leaves the network closed. If `allow_local_binding` is false, any supplied
+and leaves the network closed. `deny_local_binding` defaults to false. When it is true, any supplied
 proxy must also disable `allowLocalBinding`. The runner rejects inconsistent
 settings before starting the target.
 
@@ -100,11 +100,11 @@ the target can connect only to the actual proxy listeners, even when ordinary
 policy permits local binding.
 
 Windows requires a restricted network to enforce any domain filter. For an
-empty `domains.allow` list the caller may include its original proxy for native
+empty `domains.allow_only` list the caller may include its original proxy for native
 configuration validation. The runner starts no proxy and MXC closes public,
 private and host-loopback connections. Other domain filters require the proxy
 to be absent. MXC cannot prohibit local socket binding, so Windows rejects
-`allow_local_binding: false` before launch.
+`deny_local_binding: true` before launch.
 
 The runner rejects active restrictions with `external-sandbox` enforcement.
 Filesystem denies also require the caller to omit readable `:minimal` grants,
@@ -116,7 +116,7 @@ Linux/macOS/Windows alias and missing-path behavior otherwise remains as describ
 below. The ceiling applies to filesystem access by the sandboxed process.
 
 The runner clamps overlapping permissions. It does not reject a launch merely
-because an ordinary grant exceeds a limit. Invalid input, unsupported enforcement,
+because an ordinary grant exceeds the ceiling. Invalid input, unsupported enforcement,
 or native setup failures remain prelaunch errors. They retain the existing stderr
 and exit-status protocol; no reserved exit code or automatic policy retry is added.
 
@@ -138,7 +138,7 @@ The environment transport executes on Linux, macOS, and Windows; the descriptor 
 | `environment`                      | Object mapping strings to strings | Descriptor: required complete target environment. Environment mode: optional overrides, default `{}`. Neither accepts `null` | Names must be nonempty, NUL-free, and contain no `=`; values must be NUL-free. Both are UTF-8. Descriptor mode does not inherit ordinary launch variables. Environment mode merges overrides after optional inheritance. Private-storage exports and managed-proxy variables take precedence; transport variables are removed last.                  |
 | `inherit_environment`              | Boolean                           | Environment mode only, default `true`; no `null`; rejected in descriptor mode                                                | `false` starts the target environment empty before applying `environment`. Does not change the trusted environment used to launch the runner or its helpers.                                                                                                                                                                                         |
 | `proxy`                            | Object below                      | Optional; omission or `null` means no proxy                                                                                  | A supplied object must include all seven required fields below. Unix requires `enabled: true`; Windows treats `enabled: false` as no proxy. An enabled managed proxy takes precedence over ordinary direct network access.                                                                                                                           |
-| `limits`                           | Object above                      | Optional, default `{}`; `null` rejected                                                                                      | Native enforcement inputs for the sandbox permission ceiling. Unknown nested fields are rejected. |
+| `permission_ceiling`               | Object above                      | Optional, default `{}`; `null` rejected                                                                                      | Native enforcement inputs for the sandbox permission ceiling. Unknown nested fields are rejected. |
 | `lifecycle`                        | Object below                      | Optional, default `{}`; `null` rejected                                                                                      | Supervision, signals, caller-death observation, private storage and retirement deadline.                                                                                                                                                                                                                                                             |
 | `linux_backend`                    | String                            | Optional; omitted or `null` uses upstream's ordinary bubblewrap path when native execution is selected                       | Linux only. `"bubblewrap"` explicitly selects that same path. No aliases. Any non-null value is rejected on macOS and Windows.                                                                                                                                                                                                                       |
 | `macos_seatbelt_profile_extension` | String                            | Optional; omitted or `null` adds no SBPL                                                                                     | macOS only, and requires native enforcement. Appended trusted Seatbelt rules may grant permissions as well as deny them, including changing filesystem/network restrictions. Empty string is accepted. Invalid SBPL or embedded NUL fails before target execution. Non-null values are rejected on Linux and for external execution without a proxy. |
@@ -277,7 +277,7 @@ Crashes, SIGKILL, abrupt caller loss during startup, and malicious interference 
 
 ### Unknown and duplicate fields
 
-Top-level objects, `workspace_options`, `lifecycle`, `private_tmp`, and every `limits` object reject unknown fields and duplicate recognized fields. Upstream filesystem policy/entry structs, path/special tagged objects, and `proxy` accept and ignore unknown fields. They reject duplicate recognized struct fields and duplicate discriminators; fields belonging to other union variants are unknown for the selected variant. There is no catch-all for unrecognized enum values except the explicit special-path `unknown` representation above.
+Top-level objects, `workspace_options`, `lifecycle`, `private_tmp`, and every `permission_ceiling` object reject unknown fields and duplicate recognized fields. Upstream filesystem policy/entry structs, path/special tagged objects, and `proxy` accept and ignore unknown fields. They reject duplicate recognized struct fields and duplicate discriminators; fields belonging to other union variants are unknown for the selected variant. There is no catch-all for unrecognized enum values except the explicit special-path `unknown` representation above.
 
 The `environment`, `domains`, and `unixSockets` maps accept arbitrary string keys subject to their value/path validation. Repeated identical JSON map keys keep the last value, including in domain maps; this is separate from deny-over-allow precedence between distinct matching patterns. Do not use duplicate keys to combine permissions. Different spellings that normalize to the same host can both contribute patterns, with a matching deny taking precedence.
 
@@ -382,7 +382,7 @@ Native platform or target initialization may add environment values: some macOS 
 | `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `YARN_HTTP_PROXY`, `YARN_HTTPS_PROXY`, `npm_config_http_proxy`, `npm_config_https_proxy`, `npm_config_proxy`, `NPM_CONFIG_HTTP_PROXY`, `NPM_CONFIG_HTTPS_PROXY`, `NPM_CONFIG_PROXY` | Managed HTTP endpoint.                                                                                                           |
 | `BUNDLE_HTTP_PROXY`, `BUNDLE_HTTPS_PROXY`, `PIP_PROXY`, `DOCKER_HTTP_PROXY`, `DOCKER_HTTPS_PROXY`, `WS_PROXY`, `WSS_PROXY`, `ws_proxy`, `wss_proxy`                                                                                           | Managed HTTP endpoint.                                                                                                           |
 | `ALL_PROXY`, `all_proxy`, `FTP_PROXY`, `ftp_proxy`                                                                                                                                                                                            | Managed `socks5h` endpoint when SOCKS is enabled; otherwise HTTP.                                                                |
-| `NO_PROXY`, `no_proxy`, `npm_config_noproxy`, `NPM_CONFIG_NOPROXY`, `BUNDLE_NO_PROXY`                                                                                                                                        | Empty with mandatory domain limits or disabled local binding. Otherwise `localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`.               |
+| `NO_PROXY`, `no_proxy`, `npm_config_noproxy`, `NPM_CONFIG_NOPROXY`, `BUNDLE_NO_PROXY`                                                                                                                                        | Empty with a domain filter or disabled local binding. Otherwise `localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`.               |
 | `CODEX_NETWORK_PROXY_ACTIVE`, `CODEX_NETWORK_ALLOW_LOCAL_BINDING`                                                                                                                                                                             | `1` for proxy active; `1` or `0` for the supplied local-binding policy.                                                          |
 | `ELECTRON_GET_USE_PROXY`, `NODE_USE_ENV_PROXY`                                                                                                                                                                                                | `true` and `1`, respectively.                                                                                                    |
 | `GIT_SSH_COMMAND` on macOS with SOCKS enabled                                                                                                                                                                                                 | `CODEX_PROXY_GIT_SSH_COMMAND=1 ssh -o ProxyCommand='nc -X 5 -x <SOCKS address> %h %p'`. An existing custom command is preserved. |

@@ -18,11 +18,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if denied {
         ensure!(
             bound.err().and_then(|error| error.raw_os_error()) == Some(libc::EPERM),
-            "mandatory bind denial was not enforced"
+            "bind denial was not enforced"
         );
         ensure!(
             datagram.err().and_then(|error| error.raw_os_error()) == Some(libc::EPERM),
-            "mandatory datagram bind denial was not enforced"
+            "datagram bind denial was not enforced"
         );
     } else {
         bound.context("ordinary local binding")?;
@@ -37,7 +37,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if denied {
         ensure!(
             listening == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM),
-            "mandatory listen denial was not enforced"
+            "listen denial was not enforced"
         );
     } else {
         ensure!(listening == 0, "ordinary local listening");

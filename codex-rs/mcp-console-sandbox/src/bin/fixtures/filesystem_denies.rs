@@ -9,11 +9,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     println!("started");
     ensure!(
         std::fs::read(&read).is_err(),
-        "mandatory read deny was reopened"
+        "filesystem read denial was reopened"
     );
     ensure!(
         std::fs::write(&write, "escape").is_err(),
-        "mandatory write deny was reopened"
+        "filesystem write denial was reopened"
     );
     std::fs::write(&allowed, "allowed")?;
     println!("clamped");

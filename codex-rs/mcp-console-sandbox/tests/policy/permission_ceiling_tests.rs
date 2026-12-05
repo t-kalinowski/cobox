@@ -2,7 +2,7 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn mandatory_denies_clamp_descendant_grants_and_unrestricted_profiles() {
+fn filesystem_denies_clamp_descendant_grants_and_unrestricted_profiles() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let denied = root.join("private");
@@ -28,7 +28,8 @@ fn mandatory_denies_clamp_descendant_grants_and_unrestricted_profiles() {
                 {"path":{"type":"path","path":denied.join("nested")},"access":"read"}
             ]})
         };
-        value["limits"] = json!({"filesystem":{"deny":[denied, denied.join("nested")]}});
+        value["permission_ceiling"] =
+            json!({"filesystem":{"deny":[denied, denied.join("nested")]}});
         let output = run(frame(&value), &[]);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"started\nclamped\n");
@@ -41,7 +42,7 @@ fn mandatory_denies_clamp_descendant_grants_and_unrestricted_profiles() {
 }
 
 #[test]
-fn mandatory_denies_cover_symlink_grants_and_missing_descendants() {
+fn filesystem_denies_cover_symlink_grants_and_missing_descendants() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let denied = root.join("private");
@@ -60,7 +61,7 @@ fn mandatory_denies_cover_symlink_grants_and_missing_descendants() {
         json!({"path":{"type":"path","path":root.join("alias")},"access":"write"}),
         json!({"path":{"type":"path","path":root.join("alias/missing/child")},"access":"write"}),
     ]);
-    value["limits"] = json!({"filesystem":{"deny":[denied]}});
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[denied]}});
     let output = run(frame(&value), &[]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"started\nclamped\n");
@@ -68,7 +69,7 @@ fn mandatory_denies_cover_symlink_grants_and_missing_descendants() {
 }
 
 #[test]
-fn mandatory_denies_cover_a_subtree_of_a_writable_alias() {
+fn filesystem_denies_cover_a_subtree_of_a_writable_alias() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let real = root.join("real");
@@ -77,7 +78,7 @@ fn mandatory_denies_cover_a_subtree_of_a_writable_alias() {
     std::fs::write(real.join("private/secret"), "secret").unwrap();
     std::os::unix::fs::symlink(&real, &alias).unwrap();
     let mut value = fixture(
-        "probe-limits",
+        "probe-filesystem-denies",
         &[
             alias.join("private/secret").to_str().unwrap(),
             alias.join("private/new").to_str().unwrap(),
@@ -85,7 +86,7 @@ fn mandatory_denies_cover_a_subtree_of_a_writable_alias() {
         ],
     );
     value["network"] = json!("enabled");
-    value["limits"] = json!({"filesystem":{"deny":[real.join("private")]}});
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[real.join("private")]}});
     for grant in [&real, &alias] {
         let mut value = value.clone();
         value["filesystem"]["entries"]
@@ -115,21 +116,22 @@ fn mandatory_denies_cover_a_subtree_of_a_writable_alias() {
 }
 
 #[test]
-fn invalid_limits_and_external_enforcement_fail_before_target_start() {
-    for limits in [
+fn invalid_permission_ceiling_and_external_enforcement_fail_before_target_start() {
+    for ceiling in [
         json!({"filesystem":{"deny":["relative/path"]}}),
         json!({"filesystem":{"deny":["/tmp/*.secret"]}}),
+        json!({"network":{"deny_local_binding":null}}),
         json!({"filesystem":{"deny":["/tmp/secret"]},"unknown":true}),
     ] {
         let mut value = request(&["/bin/echo", "launched"]);
-        value["limits"] = limits;
+        value["permission_ceiling"] = ceiling;
         let output = run(frame(&value), &[]);
         assert!(!output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
     }
     let mut value = request(&["/bin/echo", "launched"]);
     value["filesystem"] = json!({"kind":"external-sandbox"});
-    value["limits"] = json!({"filesystem":{"deny":["/tmp/secret"]}});
+    value["permission_ceiling"] = json!({"filesystem":{"deny":["/tmp/secret"]}});
     let output = run(frame(&value), &[]);
     assert!(!output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -140,12 +142,12 @@ fn invalid_limits_and_external_enforcement_fail_before_target_start() {
 }
 
 #[test]
-fn private_storage_cannot_reopen_a_mandatory_deny() {
+fn private_storage_cannot_reopen_a_denied_path() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let mut value = request(&["/bin/echo", "launched"]);
     value["lifecycle"] = json!({"private_tmp":{"parent":root,"environment":["TMPDIR"]}});
-    value["limits"] = json!({"filesystem":{"deny":[root]}});
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[root]}});
     let output = run(frame(&value), &[]);
     assert!(!output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -160,7 +162,7 @@ fn private_storage_cannot_reopen_a_mandatory_deny() {
 fn unresolved_network_permissions_fail_before_target_start() {
     let mut value = request(&["/bin/echo", "launched"]);
     value["network"] = json!("enabled");
-    value["limits"] = json!({"network":{"domains":{"allow":["*.example.com"]}}});
+    value["permission_ceiling"] = json!({"network":{"domains":{"allow_only":["*.example.com"]}}});
     let mut upstream_proxy = proxy_config();
     upstream_proxy["allowUpstreamProxy"] = json!(true);
     let mut unix_proxy = proxy_config();
@@ -179,7 +181,7 @@ fn unresolved_network_permissions_fail_before_target_start() {
             "{output:?}"
         );
     }
-    value["limits"] = json!({"network":{"allow_local_binding":false}});
+    value["permission_ceiling"] = json!({"network":{"deny_local_binding":true}});
     value["proxy"] = proxy_config();
     let output = run(frame(&value), &[]);
     assert!(!output.status.success(), "{output:?}");
@@ -191,14 +193,15 @@ fn unresolved_network_permissions_fail_before_target_start() {
 }
 
 #[test]
-fn domain_limits_filter_the_requested_proxy() {
+fn domain_rules_filter_the_requested_proxy() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
-    for domains in [json!({"deny":["127.0.0.1"]}), json!({"allow":[]})] {
+    for domains in [json!({"deny":["127.0.0.1"]}), json!({"allow_only":[]})] {
         let mut value = fixture("proxy-get", &[&url]);
         value["proxy"] = proxy_config();
         value["proxy"]["allowLocalBinding"] = json!(false);
-        value["limits"] = json!({"network":{"domains":domains,"allow_local_binding":false}});
+        value["permission_ceiling"] =
+            json!({"network":{"domains":domains,"deny_local_binding":true}});
         #[cfg(target_os = "macos")]
         {
             value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
@@ -210,9 +213,10 @@ fn domain_limits_filter_the_requested_proxy() {
 }
 
 #[test]
-fn domain_limits_do_not_enable_a_restricted_network() {
+fn domain_filter_preserves_restricted_networking() {
     let mut value = fixture("context", &[]);
-    value["limits"] = json!({"network":{"domains":{"allow":["*.example.com"]}}});
+    value["permission_ceiling"] =
+        json!({"network":{"domains":{"allow_only":["*.example.com"]},"deny_local_binding":false}});
     #[cfg(target_os = "macos")]
     {
         value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
@@ -239,13 +243,13 @@ fn domain_limits_do_not_enable_a_restricted_network() {
 }
 
 #[test]
-fn mandatory_local_binding_denial_preserves_outbound_connections() {
+fn local_binding_denial_preserves_outbound_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    for limit in [None, Some(true), Some(false)] {
-        let denied = limit == Some(false);
+    for deny_local_binding in [None, Some(false), Some(true)] {
+        let denied = deny_local_binding.unwrap_or(false);
         let mut value = fixture(
-            "probe-local-binding-limit",
+            "probe-local-binding",
             &[if denied { "denied" } else { "allowed" }, &address],
         );
         value["network"] = json!("enabled");
@@ -253,11 +257,15 @@ fn mandatory_local_binding_denial_preserves_outbound_connections() {
         {
             value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
         }
-        if let Some(limit) = limit {
-            value["limits"] = json!({"network":{"allow_local_binding":limit}});
+        if let Some(deny_local_binding) = deny_local_binding {
+            value["permission_ceiling"] =
+                json!({"network":{"deny_local_binding":deny_local_binding}});
         }
         let output = run(frame(&value), &[]);
-        assert!(output.status.success(), "{limit:?}: {output:?}");
+        assert!(
+            output.status.success(),
+            "{deny_local_binding:?}: {output:?}"
+        );
         assert_eq!(
             output.stdout,
             if denied {
@@ -270,7 +278,7 @@ fn mandatory_local_binding_denial_preserves_outbound_connections() {
 }
 
 #[test]
-fn domain_limits_block_direct_host_loopback_with_local_binding_allowed() {
+fn domain_filter_blocks_direct_host_loopback_with_local_binding_allowed() {
     // On Linux a separate host address distinguishes the destination from
     // listeners in the target's network namespace.
     let host = if cfg!(target_os = "linux") {
@@ -284,7 +292,7 @@ fn domain_limits_block_direct_host_loopback_with_local_binding_allowed() {
         &[&listener.local_addr().unwrap().to_string()],
     );
     value["proxy"] = proxy_config();
-    value["limits"] = json!({"network":{"domains":{"deny":[host]}}});
+    value["permission_ceiling"] = json!({"network":{"domains":{"deny":[host]}}});
     #[cfg(target_os = "macos")]
     {
         value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
@@ -296,7 +304,7 @@ fn domain_limits_block_direct_host_loopback_with_local_binding_allowed() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn domain_limits_allow_matching_proxy_requests_and_local_binding() {
+fn domain_filter_allows_matching_proxy_requests_and_local_binding() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let response = std::thread::spawn(move || {
@@ -309,7 +317,7 @@ fn domain_limits_allow_matching_proxy_requests_and_local_binding() {
     });
     let mut value = fixture("proxy-get", &[&format!("http://{address}/")]);
     value["proxy"] = proxy_config();
-    value["limits"] = json!({"network":{"domains":{"allow":["127.0.0.1"]}}});
+    value["permission_ceiling"] = json!({"network":{"domains":{"allow_only":["127.0.0.1"]}}});
     value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
     let output = run(frame(&value), &[]);
     assert!(output.status.success(), "{output:?}");
@@ -323,7 +331,7 @@ fn domain_limits_allow_matching_proxy_requests_and_local_binding() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn mandatory_denies_survive_macos_extension_grants() {
+fn filesystem_denies_survive_macos_extension_grants() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let denied = root.join("private");
@@ -331,7 +339,7 @@ fn mandatory_denies_survive_macos_extension_grants() {
     let secret = denied.join("nested/secret");
     std::fs::write(&secret, "secret").unwrap();
     let mut value = fixture(
-        "probe-limits",
+        "probe-filesystem-denies",
         &[
             secret.to_str().unwrap(),
             denied.join("nested/new").to_str().unwrap(),
@@ -342,7 +350,7 @@ fn mandatory_denies_survive_macos_extension_grants() {
         .as_array_mut()
         .unwrap()
         .push(json!({"path":{"type":"path","path":root},"access":"write"}));
-    value["limits"] = json!({"filesystem":{"deny":[denied]}});
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[denied]}});
     value["macos_seatbelt_profile_extension"] = json!(format!(
         "(allow file-read* file-write* (subpath {}))",
         serde_json::to_string(&denied.join("nested")).unwrap()

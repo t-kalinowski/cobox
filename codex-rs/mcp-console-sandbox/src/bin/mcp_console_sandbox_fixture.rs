@@ -1,9 +1,9 @@
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[path = "fixtures/filesystem_limits.rs"]
-mod filesystem_limits;
+#[path = "fixtures/filesystem_denies.rs"]
+mod filesystem_denies;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "fixtures/local_binding_limits.rs"]
-mod local_binding_limits;
+#[path = "fixtures/local_binding.rs"]
+mod local_binding;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
@@ -42,8 +42,8 @@ fn main() -> anyhow::Result<()> {
     }
     let operation = args.next().context("fixture operation")?;
     match operation.as_str() {
-        "probe-limits" => filesystem_limits::run(args)?,
-        "probe-local-binding-limit" => local_binding_limits::run(args)?,
+        "probe-filesystem-denies" => filesystem_denies::run(args)?,
+        "probe-local-binding" => local_binding::run(args)?,
         "probe-denied-connect" => {
             let address = args.next().context("denied address")?.parse()?;
             println!("started");

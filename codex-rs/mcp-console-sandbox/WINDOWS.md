@@ -38,9 +38,9 @@ Managed TCP proxies require `allowLocalBinding: true`, because MXC host-loopback
 
 The runner applies the sandbox permission ceiling's filesystem denies after workspace, temporary-directory and private-storage grants.
 
-A domain filter requires a restricted network. The host-loopback grant used for managed proxies also permits connections to other host listeners, so a Windows launch cannot enforce selective domain access on an enabled network. With an empty `domains.allow` list, the runner validates any supplied proxy configuration, starts no proxy and leaves the network closed. Other domain filters require the proxy to be absent.
+A domain filter requires a restricted network. The host-loopback grant used for managed proxies also permits connections to other host listeners, so a Windows launch cannot enforce selective domain access on an enabled network. With an empty `domains.allow_only` list, the runner validates any supplied proxy configuration, starts no proxy and leaves the network closed. Other domain filters require the proxy to be absent.
 
-Windows rejects `allow_local_binding: false` in the runner's `limits` field. MXC can restrict traffic but has no operation for prohibiting socket binding inside the sandbox.
+Windows rejects `deny_local_binding: true` in the runner's `permission_ceiling` field. MXC can restrict traffic but has no operation for prohibiting socket binding inside the sandbox.
 
 Proxy destination lookups use Windows system DNS. Downloads require no administrator approval, AppContainer profile provisioning, or custom firewall rules; the proxy does not open a separate DNS transport. Destination and resolved-address checks remain in the existing proxy connector.
 

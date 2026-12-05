@@ -817,8 +817,7 @@ impl NetworkProxyState {
 
         let host_str = host.as_str();
 
-        // Host limits apply before DNS or approval callbacks. A blocked cap is
-        // an explicit denial, so an approval cannot turn it into an allow.
+        // Check the executor’s domain filter before DNS or approval callbacks.
         if let Some(filter) = &self.domain_filter
             && (domains_match_host_or_unscoped(&filter.denied_domains, host_str)
                 || filter
@@ -2505,5 +2504,5 @@ mod tests {
 mod host_policy_tests;
 
 #[cfg(test)]
-#[path = "limits_tests.rs"]
-mod limits_tests;
+#[path = "domain_filter_tests.rs"]
+mod domain_filter_tests;

@@ -53,9 +53,11 @@ pub async fn prepare(
         "macos_seatbelt_profile_extension is supported only on macOS"
     );
     let (mut filesystem, network) = crate::profiles::resolve(&request)?;
-    request
-        .limits
-        .validate_resolved_policy(&filesystem, network, request.proxy.as_ref())?;
+    request.permission_ceiling.validate_resolved_policy(
+        &filesystem,
+        network,
+        request.proxy.as_ref(),
+    )?;
     let mut environment = request.environment;
     if let Some(storage) = storage {
         #[cfg(target_os = "macos")]
@@ -85,7 +87,7 @@ pub async fn prepare(
             );
         }
     }
-    let denied_paths = request.limits.apply_filesystem(
+    let denied_paths = request.permission_ceiling.apply_filesystem(
         &mut filesystem,
         &request.cwd,
         request.workspace.as_ref().unwrap_or(&request.cwd),
@@ -126,7 +128,7 @@ pub async fn prepare(
                     NetworkProxyState::from_remote_launch_config_with_domain_filter(
                         RemoteNetworkProxyLaunchConfig::new(config),
                         codex_network_proxy::Platform::native(),
-                        request.limits.domain_filter()?,
+                        request.permission_ceiling.domain_filter()?,
                     )?,
                 ))
                 .build()
@@ -158,7 +160,7 @@ pub async fn prepare(
         proxy_environment: proxy_environment.keys().cloned().collect(),
         excluded_environment: request.excluded_environment,
         #[cfg(target_os = "linux")]
-        deny_local_binding: request.limits.denies_local_binding(),
+        deny_local_binding: request.permission_ceiling.denies_local_binding(),
         command: request.command,
         seatbelt: None,
     };
@@ -203,8 +205,8 @@ pub async fn prepare(
             .as_ref()
             .map(|proxy| (proxy.http_addr(), socks_enabled.then(|| proxy.socks_addr())));
         request
-            .limits
-            .append_seatbelt_network_limits(&mut profile.policy, endpoints)?;
+            .permission_ceiling
+            .append_seatbelt_network_rules(&mut profile.policy, endpoints)?;
         // KERN_PROCARGS2 can expose the host's launch environment despite
         // deny-default and the ordinary same-sandbox process-info allowance.
         // Explicitly deny outside-sandbox reads while retaining peer queries.
@@ -224,16 +226,16 @@ pub async fn prepare(
                 .push(("RUNNER_PRIVATE_ROOT".to_owned(), storage.root.clone()));
             profile.policy.push_str("\n(allow file-write* (subpath (param \"RUNNER_PRIVATE_DATA\")))\n(deny file-write* (literal (param \"RUNNER_PRIVATE_ROOT\")))\n");
         }
-        // Mandatory denies come after all trusted application/native additions.
+        // Final denies come after all trusted application/native additions.
         // Use parameters so literal path bytes never become Scheme source.
         for (index, path) in denied_paths.iter().enumerate() {
-            let key = format!("RUNNER_LIMIT_DENY_{index}");
+            let key = format!("RUNNER_CEILING_DENY_{index}");
             profile.parameters.push((key.clone(), path.to_path_buf()));
             profile.policy.push_str(&format!(
                 "\n(deny file-read* file-write* (subpath (param \"{key}\")))\n"
             ));
             for (depth, ancestor) in path.as_path().ancestors().enumerate() {
-                let key = format!("RUNNER_LIMIT_ANCESTOR_{index}_{depth}");
+                let key = format!("RUNNER_CEILING_ANCESTOR_{index}_{depth}");
                 profile
                     .parameters
                     .push((key.clone(), ancestor.to_path_buf()));

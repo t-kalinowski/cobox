@@ -308,7 +308,7 @@ fn empty_domain_allowlist_closes_host_egress() -> Result<()> {
     let address = listener.local_addr()?.to_string();
     let ordinary = json!({"extends":":read-only","network":"enabled"});
     let mut capped = json!({"extends":":read-only","network":"restricted"});
-    capped["limits"] = json!({"network":{"domains":{"allow":[]}}});
+    capped["permission_ceiling"] = json!({"network":{"domains":{"allow_only":[]}}});
     let mut capped_proxy = capped.clone();
     capped_proxy["proxy"] = proxy(
         /*allow_local_binding*/ true, /*allow_destination*/ true,

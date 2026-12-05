@@ -41,19 +41,19 @@ fn unsupported_policy_fails_preflight_without_mxc() -> anyhow::Result<()> {
             "duplicate Windows environment variable",
         ),
         (
-            json!({"limits":{"network":{"allow_local_binding":false}}}),
+            json!({"permission_ceiling":{"network":{"deny_local_binding":true}}}),
             "cannot prohibit local socket binding",
         ),
         (
-            json!({"limits":{"network":{"domains":{"allow":["example.com"]}}}}),
+            json!({"permission_ceiling":{"network":{"domains":{"allow_only":["example.com"]}}}}),
             "Windows MXC requires restricted networking without a proxy",
         ),
         (
-            json!({"limits":{"network":{"domains":{"allow":[]}}}}),
+            json!({"permission_ceiling":{"network":{"domains":{"allow_only":[]}}}}),
             "Windows MXC requires restricted networking",
         ),
         (
-            json!({"network":"restricted","limits":{"network":{"allow_local_binding":false}}}),
+            json!({"network":"restricted","permission_ceiling":{"network":{"deny_local_binding":true}}}),
             "cannot prohibit local socket binding",
         ),
     ] {
@@ -85,7 +85,7 @@ fn unsupported_policy_fails_preflight_without_mxc() -> anyhow::Result<()> {
 }
 
 #[test]
-fn mandatory_denies_clamp_native_windows_grants() -> anyhow::Result<()> {
+fn filesystem_denies_clamp_native_windows_grants() -> anyhow::Result<()> {
     if !mxc_support::available()? {
         return Ok(());
     }
@@ -116,14 +116,14 @@ fn mandatory_denies_clamp_native_windows_grants() -> anyhow::Result<()> {
         };
         let config = json!({
             "filesystem":filesystem,"network":"restricted",
-            "limits":{"filesystem":{"deny":[root.join("PRIVATE-LINK")]}}
+            "permission_ceiling":{"filesystem":{"deny":[root.join("PRIVATE-LINK")]}}
         });
         let output = Command::new(cargo_bin("mcp-console-sandbox")?)
             .current_dir(&root)
             .env("CONSOLE_POLICY", config.to_string())
             .args(["--config-env", "CONSOLE_POLICY", "--"])
             .arg(cargo_bin("mcp-console-sandbox-fixture")?)
-            .arg("probe-limits")
+            .arg("probe-filesystem-denies")
             .arg(&secret)
             .arg(alias.join("nested/new"))
             .arg(root.join("public"))
