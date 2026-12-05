@@ -65,8 +65,8 @@ ordinary sandbox policy.
 }
 ```
 
-Filesystem entries must be absolute native literal paths. Relative paths, `~`,
-wildcard syntax, and unknown fields are rejected. Console owns path expansion.
+Filesystem entries must be absolute native literal paths. Relative paths, `~`, `..`
+components, wildcard syntax, and unknown fields are rejected. Console owns path expansion.
 The runner resolves existing aliases, including symlinks with missing path tails,
 and applies the denies after profiles and private-storage grants. Narrower
 read/write entries are removed. Broad grants remain usable outside denied trees;

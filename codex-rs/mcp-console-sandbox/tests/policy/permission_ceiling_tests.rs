@@ -120,6 +120,7 @@ fn invalid_permission_ceiling_and_external_enforcement_fail_before_target_start(
     for ceiling in [
         json!({"filesystem":{"deny":["relative/path"]}}),
         json!({"filesystem":{"deny":["/tmp/*.secret"]}}),
+        json!({"filesystem":{"deny":["/tmp/parent/../child"]}}),
         json!({"network":{"deny_local_binding":null}}),
         json!({"filesystem":{"deny":["/tmp/secret"]},"unknown":true}),
     ] {

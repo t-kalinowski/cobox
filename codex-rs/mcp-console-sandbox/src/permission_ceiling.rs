@@ -338,6 +338,10 @@ fn literal_absolute_path(value: &str) -> Result<AbsolutePathBuf> {
         )),
         "filesystem.deny in the sandbox permission ceiling requires literal paths without wildcards: {value}"
     );
+    ensure!(
+        !path.components().any(|part| part == Component::ParentDir),
+        "filesystem.deny in the sandbox permission ceiling does not accept parent components: {value}"
+    );
     AbsolutePathBuf::from_absolute_path_checked(path).map_err(Into::into)
 }
 
