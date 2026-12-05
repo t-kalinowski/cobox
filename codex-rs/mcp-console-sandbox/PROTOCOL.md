@@ -73,10 +73,12 @@ read/write entries are removed. Broad grants remain usable outside denied trees;
 an unrestricted filesystem becomes a root-write policy with denied holes.
 Logical and resolved denied names are retained, and denies are projected through
 retained grant aliases so a later bind cannot reopen a masked physical subtree.
-Native writable-symlink restrictions still fail closed when such a mask cannot be
-installed safely. Redundant nested denies are
-collapsed to avoid Linux nested-mask setup failures. A required private-storage
-tree overlapping a deny is a setup error, with no fallback or target launch.
+An ordinary deny keeps its logical name and its resolved target wherever the
+ceiling leaves either one uncovered. Linux still rejects a deny that crosses a
+writable symlink. When an ordinary directory mask already covers a ceiling
+deny, Linux omits the redundant mount. If a narrower grant reopens the
+subtree, Linux installs the ceiling mask after that grant.
+A required private-storage tree overlapping a deny is a setup error.
 
 When a domain filter is present, each requested hostname must satisfy both
 the ordinary proxy policy and the filter. Within the filter, an omitted or null

@@ -633,7 +633,7 @@ fn create_filesystem_args(
     // Mask only the unreadable ancestors that sit outside every writable root.
     // Unreadable paths nested under a broader writable root are applied after
     // that broader root is bound, then reopened by any deeper writable child.
-    let mut unreadable_ancestors_of_writable_roots: Vec<PathBuf> = unreadable_roots
+    let mut masks_before_writable_binds: Vec<PathBuf> = unreadable_roots
         .iter()
         .filter(|path| {
             let unreadable_root = path.as_path();
@@ -646,11 +646,32 @@ fn create_filesystem_args(
         })
         .cloned()
         .collect();
-    unreadable_ancestors_of_writable_roots.sort_by_key(|path| path_depth(path));
-
-    for unreadable_root in &unreadable_ancestors_of_writable_roots {
-        append_unreadable_root_args(&mut bwrap_args, unreadable_root, &allowed_write_paths)?;
-    }
+    // A denied sibling of a reopened subtree stays under the parent's mask.
+    // Process it with that parent unless a bind reaches its physical path.
+    let (covered_before_writes, mut masks_after_writable_binds): (Vec<_>, Vec<_>) = unreadable_roots
+        .iter()
+        .filter(|path| {
+            !allowed_write_paths
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+        })
+        .cloned()
+        .partition(|path| {
+            masks_before_writable_binds
+                .iter()
+                .any(|parent| path.starts_with(parent))
+                && path.canonicalize().is_ok_and(|target| {
+                    !allowed_write_paths
+                        .iter()
+                        .any(|root| target.starts_with(root) || root.starts_with(&target))
+                })
+        });
+    masks_before_writable_binds.extend(covered_before_writes);
+    append_unreadable_roots_args(
+        &mut bwrap_args,
+        &mut masks_before_writable_binds,
+        &allowed_write_paths,
+    )?;
 
     for writable_root in &sorted_writable_roots {
         let root = writable_root.root.as_path();
@@ -787,26 +808,18 @@ fn create_filesystem_args(
             nested_unreadable_roots =
                 remap_paths_for_symlink_target(nested_unreadable_roots, root, target);
         }
-        nested_unreadable_roots.sort_by_key(|path| path_depth(path));
-        for unreadable_root in nested_unreadable_roots {
-            append_unreadable_root_args(&mut bwrap_args, &unreadable_root, &allowed_write_paths)?;
-        }
+        append_unreadable_roots_args(
+            &mut bwrap_args,
+            &mut nested_unreadable_roots,
+            &allowed_write_paths,
+        )?;
     }
 
-    let mut rootless_unreadable_roots: Vec<PathBuf> = unreadable_roots
-        .iter()
-        .filter(|path| {
-            let unreadable_root = path.as_path();
-            !allowed_write_paths
-                .iter()
-                .any(|root| unreadable_root.starts_with(root) || root.starts_with(unreadable_root))
-        })
-        .cloned()
-        .collect();
-    rootless_unreadable_roots.sort_by_key(|path| path_depth(path));
-    for unreadable_root in rootless_unreadable_roots {
-        append_unreadable_root_args(&mut bwrap_args, &unreadable_root, &allowed_write_paths)?;
-    }
+    append_unreadable_roots_args(
+        &mut bwrap_args,
+        &mut masks_after_writable_binds,
+        &allowed_write_paths,
+    )?;
 
     if options.mask_wslg_distro
         && !unreadable_roots.iter().any(|denied| {
@@ -1403,38 +1416,43 @@ fn append_existing_empty_directory_args(
         ));
 }
 
-fn append_unreadable_root_args(
+/// Apply a consecutive group of masks. A later writable bind starts a new
+/// group so every denial below that bind is installed again.
+fn append_unreadable_roots_args(
     bwrap_args: &mut BwrapArgs,
-    unreadable_root: &Path,
+    roots: &mut [PathBuf],
     allowed_write_paths: &[PathBuf],
 ) -> Result<()> {
-    if let Some(symlink) =
-        first_writable_symlink_component_in_path(unreadable_root, allowed_write_paths)
-    {
-        /*
-         * Deny-read masks must fail closed when the protected path crosses a
-         * symlink that remains writable to the sandboxed process. Resolving and
-         * masking the symlink's current target is a TOCTTOU snapshot: bwrap would
-         * protect the old target while the logical path could later point
-         * somewhere else.
-         */
-        return Err(CodexErr::Fatal(format!(
-            "cannot enforce sandbox deny-read path {} because it crosses writable symlink {}",
-            unreadable_root.display(),
-            symlink.display()
-        )));
-    }
-
-    if !unreadable_root.exists() {
-        if let Some(first_missing_component) = find_first_non_existent_component(unreadable_root)
-            && is_within_allowed_write_paths(&first_missing_component, allowed_write_paths)
-        {
-            append_missing_empty_file_bind_data_args(bwrap_args, &first_missing_component)?;
+    roots.sort_by_key(|path| path_depth(path));
+    let mut masked_directories = HashSet::new();
+    for root in roots.iter() {
+        // Check the logical path even when an earlier mount covers it. Masking
+        // the current target of a writable symlink cannot protect its name.
+        if let Some(symlink) = first_writable_symlink_component_in_path(root, allowed_write_paths) {
+            return Err(CodexErr::Fatal(format!(
+                "cannot enforce sandbox deny-read path {} because it crosses writable symlink {}",
+                root.display(),
+                symlink.display()
+            )));
         }
-        return Ok(());
+        if root
+            .ancestors()
+            .any(|parent| masked_directories.contains(parent))
+        {
+            continue;
+        }
+        if root.exists() {
+            append_existing_unreadable_path_args(bwrap_args, root, allowed_write_paths)?;
+            if root.is_dir() {
+                masked_directories.insert(root.as_path());
+            }
+        } else if let Some(missing) = find_first_non_existent_component(root)
+            && is_within_allowed_write_paths(&missing, allowed_write_paths)
+        {
+            append_missing_empty_file_bind_data_args(bwrap_args, &missing)?;
+        }
     }
-
-    append_existing_unreadable_path_args(bwrap_args, unreadable_root, allowed_write_paths)
+    Ok(())
 }
 
 fn append_existing_unreadable_path_args(

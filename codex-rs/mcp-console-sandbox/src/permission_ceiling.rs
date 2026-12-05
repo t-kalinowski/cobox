@@ -240,6 +240,7 @@ impl PermissionCeiling {
         };
         let mut entries = Vec::new();
         let mut grant_aliases = Vec::new();
+        let covered = |path: &AbsolutePathBuf| denied.iter().any(|deny| contains(deny, path));
         for entry in std::mem::take(&mut filesystem.entries) {
             match &entry.path {
                 FileSystemPath::Special {
@@ -264,21 +265,27 @@ impl PermissionCeiling {
                 let path = path.to_abs_path().context(
                     "the filesystem permission ceiling requires native filesystem paths",
                 )?;
-                let aliases = path_aliases(&path)?;
-                if aliases
-                    .iter()
-                    .any(|path| denied.iter().any(|deny| contains(deny, path)))
-                {
-                    // Remove narrower grants and redundant denies alike. Linux
-                    // cannot install nested mounts below an ancestor deny mask.
-                    continue;
-                }
-                if access.can_read()
-                    && let Some(resolved) = aliases.last()
-                    && resolved != &path
-                {
-                    grant_aliases.push((path.clone(), resolved.clone()));
-                }
+                let resolved = resolve_existing_prefix(&path, /*links*/ 0)?;
+                let path = if access.can_read() {
+                    if covered(&path) || covered(&resolved) {
+                        continue;
+                    }
+                    if path != resolved {
+                        grant_aliases.push((path.clone(), resolved));
+                    }
+                    path
+                } else if covered(&path) {
+                    if covered(&resolved) {
+                        continue;
+                    }
+                    // The ceiling masks the logical name, but this ordinary
+                    // deny independently protects its target outside the ceiling.
+                    resolved
+                } else {
+                    // Retain the logical name for native validation even when
+                    // the ceiling already masks its current physical target.
+                    path
+                };
                 let mut concrete = entry.clone();
                 concrete.path = path.into();
                 concrete.access = access;

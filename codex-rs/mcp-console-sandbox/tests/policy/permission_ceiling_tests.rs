@@ -396,3 +396,122 @@ fn filesystem_denies_survive_macos_extension_grants() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"started\nclamped\n");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ceiling_preserves_native_validation_of_an_ordinary_logical_deny() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let private = root.join("private");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("key"), "fixture").unwrap();
+    std::os::unix::fs::symlink(&private, work.join("alias")).unwrap();
+    let logical = work.join("alias/key");
+    let mut value = request(&["/bin/echo", "launched"]);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":work},"access":"write"}),
+            json!({"path":{"type":"path","path":logical},"access":"deny"}),
+        ]);
+    for ceiling in [json!({}), json!({"filesystem":{"deny":[private]}})] {
+        value["permission_ceiling"] = ceiling;
+        let output = run(frame(&value), &[]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("crosses writable symlink"),
+            "{output:?}"
+        );
+        assert!(diagnostic.contains(logical.to_str().unwrap()), "{output:?}");
+    }
+}
+
+#[test]
+fn ordinary_deny_keeps_its_resolved_path_outside_the_ceiling() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let private = root.join("private");
+    let physical = root.join("physical");
+    let work = root.join("work");
+    for path in [&private, &physical, &work] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::os::unix::fs::symlink(&physical, private.join("alias")).unwrap();
+    let key = physical.join("key");
+    std::fs::write(&key, "fixture").unwrap();
+    let mut value = fixture(
+        "probe-filesystem-denies",
+        &[
+            key.to_str().unwrap(),
+            key.to_str().unwrap(),
+            work.join("public").to_str().unwrap(),
+        ],
+    );
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":work},"access":"write"}),
+            json!({"path":{"type":"path","path":private.join("alias/key")},"access":"deny"}),
+        ]);
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[private]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"started\nclamped\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_ceiling_mask_respects_ordinary_denies_and_grants() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let private = root.join("private");
+    let reopened = private.join("reopened");
+    let work = root.join("work");
+    std::fs::create_dir_all(&reopened).unwrap();
+    std::fs::create_dir(&work).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&reopened, &alias).unwrap();
+    for (key, writable, writable_parent) in [
+        (private.join("key"), &work, false),
+        (private.join("key"), &reopened, false),
+        (reopened.join("key"), &reopened, false),
+        (reopened.join("key"), &alias, false),
+        (reopened.join("key"), &reopened, true),
+    ] {
+        std::fs::write(&key, "fixture").unwrap();
+        let mut value = fixture(
+            "probe-filesystem-denies",
+            &[
+                key.to_str().unwrap(),
+                key.to_str().unwrap(),
+                writable.join("public").to_str().unwrap(),
+            ],
+        );
+        value["network"] = json!("enabled");
+        value["filesystem"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!({"path":{"type":"path","path":private},"access":"deny"}),
+                json!({"path":{"type":"path","path":writable},"access":"write"}),
+            ]);
+        if writable_parent {
+            value["filesystem"]["entries"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"path":{"type":"path","path":root},"access":"write"}));
+        }
+        value["permission_ceiling"] = json!({"filesystem":{"deny":[key]}});
+        let output = run(frame(&value), &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"started\nclamped\n");
+    }
+}
