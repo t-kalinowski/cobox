@@ -397,9 +397,83 @@ fn filesystem_denies_survive_macos_extension_grants() {
     assert_eq!(output.stdout, b"started\nclamped\n");
 }
 
+#[test]
+fn ceiling_covering_a_read_only_git_pointer_keeps_its_gitdir_read_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let checkout = root.join("checkout");
+    let store = root.join("store");
+    let gitdir = store.join("metadata");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::create_dir_all(&gitdir).unwrap();
+    let pointer = checkout.join(".git");
+    std::fs::write(&pointer, "gitdir: ../store/metadata\n").unwrap();
+    let mut value = request(&[]);
+    value["network"] = json!("enabled");
+    value["cwd"] = json!(root);
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":root},"access":"write"}),
+            json!({"path":{"type":"path","path":pointer},"access":"read"}),
+        ]);
+    for (extra, access_check) in [
+        (None, "test -r store/metadata && test ! -w store/metadata"),
+        (Some((&store, "deny")), "test ! -r store/metadata"),
+        (Some((&gitdir, "write")), "test -w store/metadata"),
+        (Some((&pointer, "write")), "test -w store/metadata"),
+    ] {
+        let mut value = value.clone();
+        value["command"] = json!(["/bin/sh", "-c", access_check]);
+        if let Some((path, mode)) = extra {
+            value["filesystem"]["entries"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"path":{"type":"path","path":path},"access":mode}));
+        }
+        for ceiling in [
+            json!({}),
+            json!({"filesystem":{"deny":[pointer]}}),
+            json!({"filesystem":{"deny":[checkout]}}),
+        ] {
+            value["permission_ceiling"] = ceiling;
+            let output = run(frame(&value), &[]);
+            assert!(output.status.success(), "{value}: {output:?}");
+        }
+    }
+}
+
+#[test]
+fn read_only_alias_to_an_independent_target_is_rejected_before_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let hidden = root.join("hidden");
+    let shared = root.join("shared");
+    let alias = hidden.join("alias");
+    std::fs::create_dir(&hidden).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::symlink(&shared, &alias).unwrap();
+    let mut value = request(&["/bin/echo", "launched"]);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":alias},"access":"read"}));
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[hidden]}});
+    let output = run(frame(&value), &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("read-only alias to a target outside the ceiling"),
+        "{output:?}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn ceiling_preserves_native_validation_of_an_ordinary_logical_deny() {
+fn ceiling_preserves_native_validation_of_ordinary_logical_restrictions() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let work = root.join("work");
@@ -411,24 +485,27 @@ fn ceiling_preserves_native_validation_of_an_ordinary_logical_deny() {
     let logical = work.join("alias/key");
     let mut value = request(&["/bin/echo", "launched"]);
     value["network"] = json!("enabled");
-    value["filesystem"]["entries"]
-        .as_array_mut()
-        .unwrap()
-        .extend([
-            json!({"path":{"type":"path","path":work},"access":"write"}),
-            json!({"path":{"type":"path","path":logical},"access":"deny"}),
-        ]);
-    for ceiling in [json!({}), json!({"filesystem":{"deny":[private]}})] {
-        value["permission_ceiling"] = ceiling;
-        let output = run(frame(&value), &[]);
-        assert!(!output.status.success(), "{output:?}");
-        assert!(output.stdout.is_empty(), "{output:?}");
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            diagnostic.contains("crosses writable symlink"),
-            "{output:?}"
-        );
-        assert!(diagnostic.contains(logical.to_str().unwrap()), "{output:?}");
+    for access in ["deny", "read"] {
+        let mut value = value.clone();
+        value["filesystem"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!({"path":{"type":"path","path":work},"access":"write"}),
+                json!({"path":{"type":"path","path":logical},"access":access}),
+            ]);
+        for ceiling in [json!({}), json!({"filesystem":{"deny":[private]}})] {
+            value["permission_ceiling"] = ceiling;
+            let output = run(frame(&value), &[]);
+            assert!(!output.status.success(), "{access}: {output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostic.contains("crosses writable symlink"),
+                "{output:?}"
+            );
+            assert!(diagnostic.contains(logical.to_str().unwrap()), "{output:?}");
+        }
     }
 }
 

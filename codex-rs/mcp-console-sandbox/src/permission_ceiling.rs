@@ -241,7 +241,8 @@ impl PermissionCeiling {
         let mut entries = Vec::new();
         let mut grant_aliases = Vec::new();
         let covered = |path: &AbsolutePathBuf| denied.iter().any(|deny| contains(deny, path));
-        for entry in std::mem::take(&mut filesystem.entries) {
+        let ordinary = filesystem.prepare_local_matching(&context)?;
+        for entry in &filesystem.entries {
             match &entry.path {
                 FileSystemPath::Special {
                     value: FileSystemSpecialPath::SlashTmp,
@@ -255,26 +256,39 @@ impl PermissionCeiling {
                         | FileSystemSpecialPath::Minimal
                         | FileSystemSpecialPath::Unknown { .. },
                 } => {
-                    entries.push(entry);
+                    entries.push(entry.clone());
                     continue;
                 }
                 _ => {}
             }
             let single = FileSystemSandboxPolicy::restricted(vec![entry.clone()]);
             for (path, access) in single.resolved_entries(&context) {
-                let path = path.to_abs_path().context(
+                let native = path.to_abs_path().context(
                     "the filesystem permission ceiling requires native filesystem paths",
                 )?;
-                let resolved = resolve_existing_prefix(&path, /*links*/ 0)?;
+                let resolved = resolve_existing_prefix(&native, /*links*/ 0)?;
                 let path = if access.can_read() {
-                    if covered(&path) || covered(&resolved) {
-                        continue;
+                    if covered(&native) || covered(&resolved) {
+                        if access.can_write() || ordinary.can_write_path(&path)? {
+                            continue;
+                        }
+                        // Keep the ordinary Read as a source of native write
+                        // restrictions (including a Git pointer's gitdir).
+                        // Deny at the same specificity removes its read grant.
+                        ensure!(
+                            covered(&resolved),
+                            "cannot enforce a filesystem permission ceiling across a read-only alias to a target outside the ceiling: {}",
+                            native.display()
+                        );
+                        entries.push(FileSystemSandboxEntry::new(
+                            native.clone().into(),
+                            FileSystemAccessMode::Deny,
+                        ));
+                    } else if native != resolved {
+                        grant_aliases.push((native.clone(), resolved));
                     }
-                    if path != resolved {
-                        grant_aliases.push((path.clone(), resolved));
-                    }
-                    path
-                } else if covered(&path) {
+                    native
+                } else if covered(&native) {
                     if covered(&resolved) {
                         continue;
                     }
@@ -284,7 +298,7 @@ impl PermissionCeiling {
                 } else {
                     // Retain the logical name for native validation even when
                     // the ceiling already masks its current physical target.
-                    path
+                    native
                 };
                 let mut concrete = entry.clone();
                 concrete.path = path.into();

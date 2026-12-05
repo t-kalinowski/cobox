@@ -75,7 +75,12 @@ Logical and resolved denied names are retained, and denies are projected through
 retained grant aliases so a later bind cannot reopen a masked physical subtree.
 An ordinary deny keeps its logical name and its resolved target wherever the
 ceiling leaves either one uncovered. Linux still rejects a deny that crosses a
-writable symlink. When an ordinary directory mask already covers a ceiling
+writable symlink. A covered read-only rule retains its native write restrictions,
+including the referenced directory of a read-only Git pointer. If the read-only
+rule names an alias under a denied directory but the alias resolves outside it,
+the runner rejects the policy before launch because masking the alias would
+also mask the independent target.
+When an ordinary directory mask already covers a ceiling
 deny, Linux omits the redundant mount. If a narrower writable grant reopens
 the subtree, Linux installs the ceiling mask after that grant. Nested read-only
 grants retain the native setup behavior described below.
