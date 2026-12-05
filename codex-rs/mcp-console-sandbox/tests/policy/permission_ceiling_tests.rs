@@ -515,3 +515,33 @@ fn nested_ceiling_mask_respects_ordinary_denies_and_grants() {
         assert_eq!(output.stdout, b"started\nclamped\n");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ceiling_deny_below_an_intervening_read_grant_keeps_the_native_setup_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let readonly = root.join("private/readonly");
+    let key = readonly.join("key");
+    std::fs::create_dir_all(&readonly).unwrap();
+    std::fs::write(&key, "fixture").unwrap();
+    let mut value = request(&["/bin/echo", "launched"]);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":root.join("private")},"access":"deny"}),
+            json!({"path":{"type":"path","path":readonly},"access":"read"}),
+        ]);
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[key]}});
+    let output = run(frame(&value), &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.starts_with("bwrap: Can't ")
+            && stderr.contains(&format!("{}: Read-only file system", key.display())),
+        "{stderr}"
+    );
+}

@@ -76,8 +76,9 @@ retained grant aliases so a later bind cannot reopen a masked physical subtree.
 An ordinary deny keeps its logical name and its resolved target wherever the
 ceiling leaves either one uncovered. Linux still rejects a deny that crosses a
 writable symlink. When an ordinary directory mask already covers a ceiling
-deny, Linux omits the redundant mount. If a narrower grant reopens the
-subtree, Linux installs the ceiling mask after that grant.
+deny, Linux omits the redundant mount. If a narrower writable grant reopens
+the subtree, Linux installs the ceiling mask after that grant. Nested read-only
+grants retain the native setup behavior described below.
 A required private-storage tree overlapping a deny is a setup error.
 
 When a domain filter is present, each requested hostname must satisfy both

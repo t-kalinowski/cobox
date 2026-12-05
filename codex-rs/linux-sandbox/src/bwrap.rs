@@ -528,6 +528,7 @@ fn create_filesystem_args(
     unreadable_roots.sort();
     unreadable_roots.dedup();
 
+    let readable_roots = file_system_sandbox_policy.get_readable_roots_with_cwd(cwd);
     let mut args = if file_system_sandbox_policy.has_full_disk_read_access() {
         // Read-only root, then mount a minimal device tree.
         // In bubblewrap (`bubblewrap.c`, `SETUP_MOUNT_DEV`), `--dev /dev`
@@ -551,10 +552,9 @@ fn create_filesystem_args(
             "/dev".to_string(),
         ];
 
-        let mut readable_roots: BTreeSet<PathBuf> = file_system_sandbox_policy
-            .get_readable_roots_with_cwd(cwd)
-            .into_iter()
-            .map(PathBuf::from)
+        let mut readable_roots: BTreeSet<PathBuf> = readable_roots
+            .iter()
+            .map(|path| path.to_path_buf())
             .collect();
         if file_system_sandbox_policy.include_platform_defaults() {
             readable_roots.extend(
@@ -668,10 +668,18 @@ fn create_filesystem_args(
                     })
             });
     masks_before_writable_binds.extend(covered_before_writes);
+    let mut grant_modes: HashMap<PathBuf, FileSystemAccessMode> = readable_roots
+        .into_iter()
+        .map(|path| (path.into_path_buf(), FileSystemAccessMode::Read))
+        .collect();
+    for path in &allowed_write_paths {
+        grant_modes.insert(path.clone(), FileSystemAccessMode::Write);
+    }
     append_unreadable_roots_args(
         &mut bwrap_args,
         &mut masks_before_writable_binds,
         &allowed_write_paths,
+        &grant_modes,
     )?;
 
     for writable_root in &sorted_writable_roots {
@@ -813,6 +821,7 @@ fn create_filesystem_args(
             &mut bwrap_args,
             &mut nested_unreadable_roots,
             &allowed_write_paths,
+            &grant_modes,
         )?;
     }
 
@@ -820,6 +829,7 @@ fn create_filesystem_args(
         &mut bwrap_args,
         &mut masks_after_writable_binds,
         &allowed_write_paths,
+        &grant_modes,
     )?;
 
     if options.mask_wslg_distro
@@ -1423,6 +1433,7 @@ fn append_unreadable_roots_args(
     bwrap_args: &mut BwrapArgs,
     roots: &mut [PathBuf],
     allowed_write_paths: &[PathBuf],
+    grant_modes: &HashMap<PathBuf, FileSystemAccessMode>,
 ) -> Result<()> {
     roots.sort_by_key(|path| path_depth(path));
     let mut masked_directories = HashSet::new();
@@ -1436,9 +1447,18 @@ fn append_unreadable_roots_args(
                 symlink.display()
             )));
         }
-        if root
+        // A narrower read grant requests access inside the directory mask.
+        // Unlike a writable bind, this planner cannot reopen it later. Keep
+        // the nested deny so the native setup rejection is preserved.
+        if let Some(mask) = root
             .ancestors()
-            .any(|parent| masked_directories.contains(parent))
+            .find(|path| masked_directories.contains(*path))
+            && root
+                .ancestors()
+                .take_while(|path| *path != mask)
+                .skip(/*n*/ 1)
+                .find_map(|path| grant_modes.get(path))
+                != Some(&FileSystemAccessMode::Read)
         {
             continue;
         }
