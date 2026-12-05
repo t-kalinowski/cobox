@@ -3,8 +3,7 @@
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
-use codex_network_proxy::NetworkProxyConfig;
-use codex_network_proxy::NetworkProxyLimits;
+use codex_network_proxy::NetworkProxyDomainFilter;
 use codex_network_proxy::RemoteNetworkProxyConfig;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
@@ -53,10 +52,10 @@ impl Limits {
         for path in &self.filesystem.deny {
             literal_absolute_path(path)?;
         }
-        self.network_proxy_limits().validate()
+        self.domain_filter().map(|_| ())
     }
 
-    pub fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         !self.filesystem.deny.is_empty()
             || self.has_domain_limits()
             || self.network.allow_local_binding == Some(false)
@@ -67,28 +66,25 @@ impl Limits {
     }
 
     #[cfg(windows)]
-    pub fn close_windows_egress_if_denied(
+    pub fn validate_unused_proxy(
         &self,
         network: NetworkSandboxPolicy,
         proxy: &mut Option<RemoteNetworkProxyConfig>,
-    ) -> Result<NetworkSandboxPolicy> {
-        if !self
-            .network
-            .domains
-            .allow
-            .as_ref()
-            .is_some_and(Vec::is_empty)
+    ) -> Result<()> {
+        // On a closed Windows network the caller can retain its original proxy
+        // for native validation. The closed network never starts that proxy.
+        if !network.is_enabled()
+            && self
+                .network
+                .domains
+                .allow
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            && let Some(config) = proxy.take()
         {
-            return Ok(network);
+            crate::windows_proxy::validated_state(config)?;
         }
-        if let Some(config) = proxy.take() {
-            // An empty ceiling removes the endpoint but still validates the
-            // caller's ordinary proxy configuration before running anything.
-            crate::windows_proxy::validated_state(config, self.network_proxy_limits())?;
-        }
-        // The existing restricted native policy closes host loopback and
-        // grants neither public nor private network capabilities.
-        Ok(NetworkSandboxPolicy::Restricted)
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -96,70 +92,42 @@ impl Limits {
         self.network.allow_local_binding == Some(false)
     }
 
-    pub fn network_proxy_limits(&self) -> NetworkProxyLimits {
-        NetworkProxyLimits {
-            allowed_domains: self.network.domains.allow.clone(),
-            denied_domains: self.network.domains.deny.clone(),
-            allow_local_binding: self.network.allow_local_binding,
-        }
+    pub fn domain_filter(&self) -> Result<Option<NetworkProxyDomainFilter>> {
+        NetworkProxyDomainFilter::compile(
+            self.network.domains.allow.as_deref(),
+            &self.network.domains.deny,
+        )
     }
 
-    /// Keep the ordinary policy's default denial. Only full networking needs a
-    /// new allow-all proxy when an immutable ceiling is supplied.
-    pub fn prepare_network(
+    pub fn validate_resolved_policy(
         &self,
         filesystem: &FileSystemSandboxPolicy,
         network: NetworkSandboxPolicy,
-        proxy: &mut Option<RemoteNetworkProxyConfig>,
+        proxy: Option<&RemoteNetworkProxyConfig>,
     ) -> Result<()> {
         ensure!(
             !self.is_active() || filesystem.kind != FileSystemSandboxKind::ExternalSandbox,
-            "limits cannot be enforced with external-sandbox filesystem policy"
+            "cannot enforce a sandbox permission ceiling with an external-sandbox filesystem policy"
         );
-        let network_limited =
-            self.has_domain_limits() || self.network.allow_local_binding == Some(false);
-        if !network_limited {
-            return Ok(());
+        if self.network.allow_local_binding == Some(false) {
+            ensure!(
+                !cfg!(windows),
+                "Windows MXC cannot prohibit local socket binding for the sandbox permission ceiling"
+            );
+            ensure!(
+                proxy.is_none_or(|proxy| !proxy.allow_local_binding),
+                "the sandbox permission ceiling requires allowLocalBinding=false on the managed proxy"
+            );
         }
-        ensure!(
-            !cfg!(windows) || self.network.allow_local_binding != Some(false),
-            "limits.allow_local_binding=false is unsupported by the Windows MXC backend: MXC controls traffic and cannot prohibit socket binding"
-        );
-        ensure!(
-            !cfg!(windows)
-                || !self.has_domain_limits()
-                || (proxy.is_none() && !network.is_enabled()),
-            "selective domain limits are unsupported by Windows MXC with an enabled network or managed proxy"
-        );
-        // Unix applies a binding-only limit in the native target policy.
-        if proxy.is_none() && network.is_enabled() && self.has_domain_limits() {
-            let mut config = NetworkProxyConfig {
-                enabled: true,
-                enable_socks5_udp: false,
-                allow_upstream_proxy: false,
-                ..NetworkProxyConfig::default()
-            };
-            config.set_allowed_domains(vec!["*".to_owned()]);
-            // An unrestricted network includes local binding unless capped.
-            config.allow_local_binding = Some(self.network.allow_local_binding != Some(false));
-            *proxy = Some(RemoteNetworkProxyConfig::from_effective_config(&config)?);
-        }
-        if let Some(proxy) = proxy {
-            // `true` is a ceiling, not a grant.
-            proxy.allow_local_binding &= self.network.allow_local_binding != Some(false);
-            if self.has_domain_limits() {
-                // Upstream proxy endpoints are otherwise exempt from target
-                // destination checks. A mandatory cap cannot exempt that hop.
-                proxy.allow_upstream_proxy = false;
-                ensure!(
-                    !proxy.dangerously_allow_all_unix_sockets
-                        && proxy
-                            .unix_sockets
-                            .as_ref()
-                            .is_none_or(|sockets| sockets.entries.is_empty()),
-                    "domain limits cannot be enforced with host Unix-socket proxy access"
-                );
-            }
+        if self.has_domain_limits() {
+            ensure!(
+                !cfg!(windows) || (!network.is_enabled() && proxy.is_none()),
+                "Windows MXC requires restricted networking without a proxy to enforce the domain rules in the sandbox permission ceiling"
+            );
+            ensure!(
+                !network.is_enabled() || proxy.is_some(),
+                "an enabled network with a domain-filtered sandbox permission ceiling requires a managed proxy"
+            );
         }
         Ok(())
     }
@@ -168,7 +136,7 @@ impl Limits {
     pub fn append_seatbelt_network_limits(
         &self,
         policy: &mut String,
-        managed_network: Option<&codex_network_proxy::ManagedNetworkSandboxContext>,
+        proxy_endpoints: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>)>,
     ) -> Result<()> {
         use std::net::IpAddr;
         use std::net::Ipv4Addr;
@@ -181,18 +149,9 @@ impl Limits {
             // The ordinary profile already permits the proxy. Deny outbound
             // everywhere else after application extensions, including when
             // ordinary local binding permits other loopback connections.
-            let endpoints = match managed_network {
-                Some(context) => context
-                    .proxy_only_endpoints
-                    .as_deref()
-                    .context("domain limits require prepared proxy listener addresses")?,
-                None => &[],
-            };
-            if endpoints.is_empty() {
-                policy.push_str("\n(deny network-outbound)\n");
-            } else {
+            if let Some((http, socks)) = proxy_endpoints {
                 policy.push_str("\n(deny network-outbound (require-not (require-any");
-                for endpoint in endpoints {
+                for endpoint in std::iter::once(http).chain(socks) {
                     // Seatbelt accepts only "*" and "localhost" here. Select
                     // the TCP family so the rule matches the owned listener.
                     let family = match endpoint.ip() {
@@ -206,6 +165,8 @@ impl Limits {
                     ));
                 }
                 policy.push_str(")))\n");
+            } else {
+                policy.push_str("\n(deny network-outbound)\n");
             }
         }
         Ok(())
@@ -224,10 +185,6 @@ impl Limits {
             return Ok(Vec::new());
         }
         ensure!(
-            filesystem.kind != FileSystemSandboxKind::ExternalSandbox,
-            "filesystem limits cannot be enforced with external-sandbox policy"
-        );
-        ensure!(
             !filesystem
                 .entries
                 .iter()
@@ -238,7 +195,7 @@ impl Limits {
                             value: FileSystemSpecialPath::Minimal
                         }
                     )),
-            "filesystem limits cannot be combined with the minimal platform-default grant"
+            "cannot enforce the filesystem permission ceiling with the minimal platform-default grant"
         );
         let mut denied = Vec::new();
         for value in &self.filesystem.deny {
@@ -254,7 +211,7 @@ impl Limits {
                 !path_aliases(&storage)?
                     .iter()
                     .any(|path| denied.iter().any(|deny| overlaps(path, deny))),
-                "filesystem limits conflict with required private storage: {}",
+                "the filesystem permission ceiling conflicts with required private storage: {}",
                 storage.display()
             );
         }
@@ -304,9 +261,9 @@ impl Limits {
             }
             let single = FileSystemSandboxPolicy::restricted(vec![entry.clone()]);
             for (path, access) in single.resolved_entries(&context) {
-                let path = path
-                    .to_abs_path()
-                    .context("limits require native filesystem paths")?;
+                let path = path.to_abs_path().context(
+                    "the filesystem permission ceiling requires native filesystem paths",
+                )?;
                 let aliases = path_aliases(&path)?;
                 if aliases
                     .iter()
@@ -373,13 +330,13 @@ fn literal_absolute_path(value: &str) -> Result<AbsolutePathBuf> {
     let path = Path::new(value);
     ensure!(
         path.is_absolute(),
-        "limits.filesystem.deny requires absolute paths: {value}"
+        "filesystem.deny in the sandbox permission ceiling requires absolute paths: {value}"
     );
     ensure!(
         !value.contains('\0') && !path.components().any(|part| matches!(part,
             Component::Normal(name) if name.to_string_lossy().contains(['*', '?', '[', ']', '{', '}'])
         )),
-        "limits.filesystem.deny requires literal paths, without wildcards: {value}"
+        "filesystem.deny in the sandbox permission ceiling requires literal paths without wildcards: {value}"
     );
     AbsolutePathBuf::from_absolute_path_checked(path).map_err(Into::into)
 }
@@ -437,7 +394,7 @@ fn path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
 fn resolve_existing_prefix(path: &AbsolutePathBuf, links: usize) -> Result<AbsolutePathBuf> {
     ensure!(
         links < 40,
-        "too many symbolic links while resolving filesystem limits: {}",
+        "too many symbolic links in a filesystem permission ceiling path: {}",
         path.display()
     );
     for ancestor in path.as_path().ancestors() {
@@ -461,14 +418,24 @@ fn resolve_existing_prefix(path: &AbsolutePathBuf, links: usize) -> Result<Absol
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error).context("inspect filesystem limit alias"),
+                    Err(error) => {
+                        return Err(error)
+                            .context("inspect filesystem permission ceiling path alias");
+                    }
                 }
             }
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("resolve filesystem limit path {}", path.display()));
+                return Err(error).with_context(|| {
+                    format!(
+                        "resolve filesystem permission ceiling path {}",
+                        path.display()
+                    )
+                });
             }
         }
     }
-    anyhow::bail!("cannot resolve filesystem limit path {}", path.display())
+    anyhow::bail!(
+        "cannot resolve filesystem permission ceiling path {}",
+        path.display()
+    )
 }

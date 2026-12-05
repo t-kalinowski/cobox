@@ -42,15 +42,19 @@ fn unsupported_policy_fails_preflight_without_mxc() -> anyhow::Result<()> {
         ),
         (
             json!({"limits":{"network":{"allow_local_binding":false}}}),
-            "allow_local_binding=false",
+            "cannot prohibit local socket binding",
         ),
         (
             json!({"limits":{"network":{"domains":{"allow":["example.com"]}}}}),
-            "selective domain limits are unsupported by Windows MXC",
+            "Windows MXC requires restricted networking without a proxy",
+        ),
+        (
+            json!({"limits":{"network":{"domains":{"allow":[]}}}}),
+            "Windows MXC requires restricted networking",
         ),
         (
             json!({"network":"restricted","limits":{"network":{"allow_local_binding":false}}}),
-            "limits.allow_local_binding=false is unsupported",
+            "cannot prohibit local socket binding",
         ),
     ] {
         let mut config = json!({

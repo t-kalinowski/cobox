@@ -43,7 +43,7 @@ impl Prepared {
 }
 
 pub async fn prepare(
-    mut request: Bootstrap,
+    request: Bootstrap,
     signals: SignalState,
     storage: Option<&Storage>,
     setup_fd: RawFd,
@@ -55,7 +55,7 @@ pub async fn prepare(
     let (mut filesystem, network) = crate::profiles::resolve(&request)?;
     request
         .limits
-        .prepare_network(&filesystem, network, &mut request.proxy)?;
+        .validate_resolved_policy(&filesystem, network, request.proxy.as_ref())?;
     let mut environment = request.environment;
     if let Some(storage) = storage {
         #[cfg(target_os = "macos")]
@@ -114,14 +114,19 @@ pub async fn prepare(
         sandbox != SandboxType::None || request.macos_seatbelt_profile_extension.is_none(),
         "a Seatbelt extension requires native enforcement"
     );
+    #[cfg(target_os = "macos")]
+    let socks_enabled = request
+        .proxy
+        .as_ref()
+        .is_some_and(|config| config.enable_socks5);
     let proxy = if let Some(config) = request.proxy {
         Some(
             NetworkProxy::builder()
                 .state(Arc::new(
-                    NetworkProxyState::from_remote_launch_config_with_limits(
+                    NetworkProxyState::from_remote_launch_config_with_domain_filter(
                         RemoteNetworkProxyLaunchConfig::new(config),
                         codex_network_proxy::Platform::native(),
-                        request.limits.network_proxy_limits(),
+                        request.limits.domain_filter()?,
                     )?,
                 ))
                 .build()
@@ -194,9 +199,12 @@ pub async fn prepare(
             profile.policy.push('\n');
             profile.policy.push_str(&extension);
         }
+        let endpoints = proxy
+            .as_ref()
+            .map(|proxy| (proxy.http_addr(), socks_enabled.then(|| proxy.socks_addr())));
         request
             .limits
-            .append_seatbelt_network_limits(&mut profile.policy, managed_network.as_ref())?;
+            .append_seatbelt_network_limits(&mut profile.policy, endpoints)?;
         // KERN_PROCARGS2 can expose the host's launch environment despite
         // deny-default and the ordinary same-sandbox process-info allowance.
         // Explicitly deny outside-sandbox reads while retaining peer queries.

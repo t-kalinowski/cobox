@@ -44,40 +44,20 @@ pub(crate) fn validate(config: &RemoteNetworkProxyConfig) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validated_state(
-    config: RemoteNetworkProxyConfig,
-    limits: codex_network_proxy::NetworkProxyLimits,
-) -> Result<NetworkProxyState> {
+pub(crate) fn validated_state(config: RemoteNetworkProxyConfig) -> Result<NetworkProxyState> {
     validate(&config)?;
-    NetworkProxyState::from_remote_launch_config_with_limits(
+    NetworkProxyState::from_remote_launch_config(
         RemoteNetworkProxyLaunchConfig::new(config),
         codex_network_proxy::Platform::native(),
-        limits,
     )
 }
 
-#[cfg(test)]
 pub(crate) async fn start(
     config: RemoteNetworkProxyConfig,
     job: &JobObject,
     environment: &mut HashMap<String, String>,
 ) -> Result<Prepared> {
-    start_with_limits(
-        config,
-        codex_network_proxy::NetworkProxyLimits::default(),
-        job,
-        environment,
-    )
-    .await
-}
-
-pub(crate) async fn start_with_limits(
-    config: RemoteNetworkProxyConfig,
-    limits: codex_network_proxy::NetworkProxyLimits,
-    job: &JobObject,
-    environment: &mut HashMap<String, String>,
-) -> Result<Prepared> {
-    let mut state = validated_state(config, limits)?;
+    let mut state = validated_state(config)?;
     let handle = unsafe { BorrowedHandle::borrow_raw(job.as_raw_handle()) };
     state.set_windows_client_job(handle.try_clone_to_owned()?);
     let proxy = NetworkProxy::builder()

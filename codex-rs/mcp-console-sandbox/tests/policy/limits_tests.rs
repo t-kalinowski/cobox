@@ -134,7 +134,7 @@ fn invalid_limits_and_external_enforcement_fail_before_target_start() {
     assert!(!output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("limits"),
+        String::from_utf8_lossy(&output.stderr).contains("permission ceiling"),
         "{output:?}"
     );
 }
@@ -150,18 +150,54 @@ fn private_storage_cannot_reopen_a_mandatory_deny() {
     assert!(!output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("private storage"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("permission ceiling conflicts with required private storage"),
         "{output:?}"
     );
 }
 
 #[test]
-fn domain_limits_keep_enabled_network_behind_the_proxy() {
+fn unresolved_network_permissions_fail_before_target_start() {
+    let mut value = request(&["/bin/echo", "launched"]);
+    value["network"] = json!("enabled");
+    value["limits"] = json!({"network":{"domains":{"allow":["*.example.com"]}}});
+    let mut upstream_proxy = proxy_config();
+    upstream_proxy["allowUpstreamProxy"] = json!(true);
+    let mut unix_proxy = proxy_config();
+    unix_proxy["dangerouslyAllowAllUnixSockets"] = json!(true);
+    for (proxy, message) in [
+        (Value::Null, "requires a managed proxy"),
+        (upstream_proxy, "upstream proxy routing"),
+        (unix_proxy, "host Unix sockets"),
+    ] {
+        value["proxy"] = proxy;
+        let output = run(frame(&value), &[]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
+    }
+    value["limits"] = json!({"network":{"allow_local_binding":false}});
+    value["proxy"] = proxy_config();
+    let output = run(frame(&value), &[]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("allowLocalBinding=false"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn domain_limits_filter_the_requested_proxy() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     for domains in [json!({"deny":["127.0.0.1"]}), json!({"allow":[]})] {
         let mut value = fixture("proxy-get", &[&url]);
-        value["network"] = json!("enabled");
+        value["proxy"] = proxy_config();
+        value["proxy"]["allowLocalBinding"] = json!(false);
         value["limits"] = json!({"network":{"domains":domains,"allow_local_binding":false}});
         #[cfg(target_os = "macos")]
         {
@@ -247,7 +283,7 @@ fn domain_limits_block_direct_host_loopback_with_local_binding_allowed() {
         "probe-denied-connect",
         &[&listener.local_addr().unwrap().to_string()],
     );
-    value["network"] = json!("enabled");
+    value["proxy"] = proxy_config();
     value["limits"] = json!({"network":{"domains":{"deny":[host]}}});
     #[cfg(target_os = "macos")]
     {
@@ -272,7 +308,7 @@ fn domain_limits_allow_matching_proxy_requests_and_local_binding() {
             .unwrap();
     });
     let mut value = fixture("proxy-get", &[&format!("http://{address}/")]);
-    value["network"] = json!("enabled");
+    value["proxy"] = proxy_config();
     value["limits"] = json!({"network":{"domains":{"allow":["127.0.0.1"]}}});
     value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
     let output = run(frame(&value), &[]);

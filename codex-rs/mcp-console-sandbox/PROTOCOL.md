@@ -45,14 +45,13 @@ Neither caller transport accepts later control messages or emits acknowledgments
 
 ## Complete JSON reference
 
-### Immutable limits
+### Sandbox permission ceiling
 
-Both transports accept an optional `limits` object. It only removes access from
-the ordinary policy; it never grants access. An absent object or `{}` leaves the
-existing behavior unchanged. The launcher supplies these limits as trusted input;
-the runner does not discover admin files or authenticate the caller.
-
-Example configuration fragment:
+Both transports accept an optional `limits` object. Console reads the launcher's
+permission ceiling, selects the ordinary network and proxy settings, and sends
+the native restrictions that still need enforcement. This fragment shows the
+runner's wire representation. Omitting `limits` or supplying `{}` uses the
+ordinary sandbox policy.
 
 ```jsonc
 {
@@ -79,41 +78,42 @@ installed safely. Redundant nested denies are
 collapsed to avoid Linux nested-mask setup failures. A required private-storage
 tree overlapping a deny is a setup error, with no fallback or target launch.
 
-Network allow lists intersect by matching each requested hostname against both
-the ordinary list and the limit. This preserves ordinary wildcard semantics
-without trying to flatten arbitrary glob intersections. An absent limit allow
-list adds no cap; `allow: []` permits no destinations. Both deny lists always win.
-`allow_local_binding: false` removes local binding; `true` does not turn it on.
-A restricted network without a proxy stays restricted. Enabled networking with
-domain limits receives an enforced managed proxy; it cannot disable filtering.
-On Linux, a binding-only limit preserves ordinary outbound networking and denies
-`bind` and `listen` directly after native helper setup, including implicit binding
-through `listen`. It also denies the `io_uring` syscalls that could bypass those
-checks. Ordinary outbound connections may still receive an ephemeral local port.
-Existing proxy routing is retained when a binding limit is applied.
-On macOS, a binding-only limit preserves ordinary outbound networking. Final Seatbelt rules prohibit binding and accepting connections after any application extension. With domain limits, the target can connect only to the managed proxy's TCP listeners. Each rule selects the listener's IPv4 or IPv6 loopback address and port. Ordinary local binding can remain enabled independently of outbound routing.
-The immutable caps survive any ordinary proxy policy update. Domain limits
-disable upstream proxy hops, which otherwise have an exemption from ordinary
-destination checks; they do not silently trust an arbitrary relay endpoint.
+When a domain filter is present, each requested hostname must satisfy both
+the ordinary proxy policy and the filter. Within the filter, an absent `allow`
+list adds no restriction, an empty list blocks every destination, and a matching
+`deny` always wins. The proxy uses its ordinary hostname pattern syntax for
+both lists.
 
-Unsupported combinations fail before the target starts. Active limits cannot
-use `external-sandbox`. Filesystem denies cannot be combined with readable
-`:minimal` grants, whose platform defaults are generated later. Domain limits reject
-host Unix-socket proxy grants.
-On Windows, selective domain limits are unsupported with enabled networking or
-a managed proxy. The native host-loopback grant permits other host listeners.
-An empty `domains.allow` list selects the native restricted network and starts
-no proxy. It closes public, private, and host-loopback connections.
-An immutable `allow_local_binding: false` is unsupported on Windows because MXC
-has no policy operation for prohibiting socket binding inside the sandbox.
-A disabled network can still carry dormant domain limits without enabling a proxy.
-These are enforcement limitations, not conflicting ordinary/admin entries.
+On Linux and macOS, send a managed proxy when filtering an enabled network.
+Disable upstream proxy routing and host Unix-socket grants on that proxy.
+For a restricted network without a proxy, the runner validates the patterns
+and leaves the network closed. If `allow_local_binding` is false, any supplied
+proxy must also disable `allowLocalBinding`. The runner rejects inconsistent
+settings before starting the target.
+
+A binding-only restriction preserves ordinary outbound networking on Linux and
+macOS. Linux denies `bind` and `listen` for the target after helper setup,
+including implicit binding through `listen`. The native filter also restricts
+`io_uring`. On macOS, the final Seatbelt rules prohibit binding and accepting
+connections after any application extension. When a domain filter is present,
+the target can connect only to the actual proxy listeners, even when ordinary
+policy permits local binding.
+
+Windows requires a restricted network to enforce any domain filter. For an
+empty `domains.allow` list the caller may include its original proxy for native
+configuration validation. The runner starts no proxy and MXC closes public,
+private and host-loopback connections. Other domain filters require the proxy
+to be absent. MXC cannot prohibit local socket binding, so Windows rejects
+`allow_local_binding: false` before launch.
+
+The runner rejects active restrictions with `external-sandbox` enforcement.
+Filesystem denies also require the caller to omit readable `:minimal` grants,
+whose defaults are generated later.
 
 On macOS, final literal read/write denies and ancestor unlink protection follow
 all permitted filesystem extensions and private-storage additions. Native
 Linux/macOS/Windows alias and missing-path behavior otherwise remains as described
-below. Limits protect sandboxed access to these paths, not content already copied
-elsewhere or authority held by a separate unsandboxed process.
+below. The ceiling applies to filesystem access by the sandboxed process.
 
 The runner clamps overlapping permissions. It does not reject a launch merely
 because an ordinary grant exceeds a limit. Invalid input, unsupported enforcement,
@@ -138,7 +138,7 @@ The environment transport executes on Linux, macOS, and Windows; the descriptor 
 | `environment`                      | Object mapping strings to strings | Descriptor: required complete target environment. Environment mode: optional overrides, default `{}`. Neither accepts `null` | Names must be nonempty, NUL-free, and contain no `=`; values must be NUL-free. Both are UTF-8. Descriptor mode does not inherit ordinary launch variables. Environment mode merges overrides after optional inheritance. Private-storage exports and managed-proxy variables take precedence; transport variables are removed last.                  |
 | `inherit_environment`              | Boolean                           | Environment mode only, default `true`; no `null`; rejected in descriptor mode                                                | `false` starts the target environment empty before applying `environment`. Does not change the trusted environment used to launch the runner or its helpers.                                                                                                                                                                                         |
 | `proxy`                            | Object below                      | Optional; omission or `null` means no proxy                                                                                  | A supplied object must include all seven required fields below. Unix requires `enabled: true`; Windows treats `enabled: false` as no proxy. An enabled managed proxy takes precedence over ordinary direct network access.                                                                                                                           |
-| `limits`                           | Object above                      | Optional, default `{}`; `null` rejected                                                                                      | Immutable filesystem and network ceilings applied after ordinary policy resolution. Unknown nested fields are rejected. |
+| `limits`                           | Object above                      | Optional, default `{}`; `null` rejected                                                                                      | Native enforcement inputs for the sandbox permission ceiling. Unknown nested fields are rejected. |
 | `lifecycle`                        | Object below                      | Optional, default `{}`; `null` rejected                                                                                      | Supervision, signals, caller-death observation, private storage and retirement deadline.                                                                                                                                                                                                                                                             |
 | `linux_backend`                    | String                            | Optional; omitted or `null` uses upstream's ordinary bubblewrap path when native execution is selected                       | Linux only. `"bubblewrap"` explicitly selects that same path. No aliases. Any non-null value is rejected on macOS and Windows.                                                                                                                                                                                                                       |
 | `macos_seatbelt_profile_extension` | String                            | Optional; omitted or `null` adds no SBPL                                                                                     | macOS only, and requires native enforcement. Appended trusted Seatbelt rules may grant permissions as well as deny them, including changing filesystem/network restrictions. Empty string is accepted. Invalid SBPL or embedded NUL fails before target execution. Non-null values are rejected on Linux and for external execution without a proxy. |

@@ -307,7 +307,7 @@ fn empty_domain_allowlist_closes_host_egress() -> Result<()> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?.to_string();
     let ordinary = json!({"extends":":read-only","network":"enabled"});
-    let mut capped = ordinary.clone();
+    let mut capped = json!({"extends":":read-only","network":"restricted"});
     capped["limits"] = json!({"network":{"domains":{"allow":[]}}});
     let mut capped_proxy = capped.clone();
     capped_proxy["proxy"] = proxy(
