@@ -648,24 +648,25 @@ fn create_filesystem_args(
         .collect();
     // A denied sibling of a reopened subtree stays under the parent's mask.
     // Process it with that parent unless a bind reaches its physical path.
-    let (covered_before_writes, mut masks_after_writable_binds): (Vec<_>, Vec<_>) = unreadable_roots
-        .iter()
-        .filter(|path| {
-            !allowed_write_paths
-                .iter()
-                .any(|root| path.starts_with(root) || root.starts_with(path))
-        })
-        .cloned()
-        .partition(|path| {
-            masks_before_writable_binds
-                .iter()
-                .any(|parent| path.starts_with(parent))
-                && path.canonicalize().is_ok_and(|target| {
-                    !allowed_write_paths
-                        .iter()
-                        .any(|root| target.starts_with(root) || root.starts_with(&target))
-                })
-        });
+    let (covered_before_writes, mut masks_after_writable_binds): (Vec<_>, Vec<_>) =
+        unreadable_roots
+            .iter()
+            .filter(|path| {
+                !allowed_write_paths
+                    .iter()
+                    .any(|root| path.starts_with(root) || root.starts_with(path))
+            })
+            .cloned()
+            .partition(|path| {
+                masks_before_writable_binds
+                    .iter()
+                    .any(|parent| path.starts_with(parent))
+                    && path.canonicalize().is_ok_and(|target| {
+                        !allowed_write_paths
+                            .iter()
+                            .any(|root| target.starts_with(root) || root.starts_with(&target))
+                    })
+            });
     masks_before_writable_binds.extend(covered_before_writes);
     append_unreadable_roots_args(
         &mut bwrap_args,
