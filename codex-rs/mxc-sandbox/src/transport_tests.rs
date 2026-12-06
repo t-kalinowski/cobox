@@ -16,6 +16,7 @@ use super::encode;
 fn command(args: Vec<String>) -> MxcCommand {
     MxcCommand {
         permissions: PermissionProfile::read_only(),
+        deny: Vec::new(),
         deny_write: Vec::new(),
         sandbox_policy_cwd: PathBuf::from("workspace"),
         managed_network: None,

@@ -6,6 +6,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::OwnedHandle;
 use std::path::Component;
 use std::path::Path;
@@ -18,6 +19,9 @@ use codex_windows_sandbox::DirectoryOpenDisposition;
 use codex_windows_sandbox::open_directory_no_reparse;
 use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
@@ -79,9 +83,10 @@ pub(super) fn expand_short_names(path: PathBuf) -> io::Result<PathBuf> {
 
 /// Intersect the final MXC grants, including generated volume children. A
 /// read-only rule is a grant, so introduce one only where MXC allowed a write.
-fn restrict_writes(
+fn apply_filesystem_ceiling(
     policy: &mut ContainerPolicy,
-    paths: &[AbsolutePathBuf],
+    deny: &[AbsolutePathBuf],
+    deny_write: &[AbsolutePathBuf],
 ) -> io::Result<Vec<OwnedHandle>> {
     let ordinary_write = std::mem::take(&mut policy.readwrite_paths);
     let ordinary_writable = |path: &Path| {
@@ -105,7 +110,16 @@ fn restrict_writes(
     };
     let mut restricted = Vec::new();
     let mut protected_directories = HashMap::new();
-    for path in paths {
+    for (path, full_deny) in deny
+        .iter()
+        .map(|path| (path, true))
+        .chain(deny_write.iter().map(|path| (path, false)))
+    {
+        let field = if full_deny {
+            "filesystem.deny"
+        } else {
+            "filesystem.deny_write"
+        };
         // Pin parents first so a later component cannot be renamed during setup.
         let mut ancestors = path.as_path().ancestors().collect::<Vec<_>>();
         ancestors.reverse();
@@ -114,12 +128,22 @@ fn restrict_writes(
                 .parent()
                 .is_some_and(|parent| ordinary_writable(parent) || ordinary_writable(ancestor));
             match std::fs::symlink_metadata(ancestor) {
-                // A stable first link can conceal another mutable reparse point.
-                // MXC does not pin the full chain, so reject such spellings.
                 Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
-                    return Err(io::Error::other(
-                        "Windows MXC cannot enforce filesystem.deny_write through a reparse point",
-                    ));
+                    if !full_deny {
+                        return Err(io::Error::other(
+                            "Windows MXC cannot enforce filesystem.deny_write through a reparse point",
+                        ));
+                    }
+                    pin_denied_reparse_point(
+                        ancestor,
+                        path.as_path()
+                            .strip_prefix(ancestor)
+                            .expect("path ancestor"),
+                        meta.is_dir(),
+                        deny,
+                        &mut protected_directories,
+                    )?;
+                    break;
                 }
                 Ok(meta)
                     if meta.is_dir()
@@ -131,25 +155,32 @@ fn restrict_writes(
                         FILE_TRAVERSE,
                         FILE_SHARE_READ | FILE_SHARE_WRITE,
                         DirectoryOpenDisposition::OpenExisting,
-                    ).map_err(|_| io::Error::other(
-                        "Windows MXC could not pin a directory required by filesystem.deny_write",
-                    ))?;
+                    )
+                    .map_err(|_| {
+                        io::Error::other(format!(
+                            "Windows MXC could not pin a directory required by {field}"
+                        ))
+                    })?;
                     protected_directories.insert(ancestor.to_path_buf(), handle);
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if ancestor != path.as_path() && may_move {
-                        return Err(io::Error::other(
-                            "Windows MXC cannot enforce filesystem.deny_write beneath a missing writable directory",
-                        ));
+                        return Err(io::Error::other(format!(
+                            "Windows MXC cannot enforce {field} beneath a missing writable directory"
+                        )));
                     }
                 }
                 Err(e) => return Err(e),
             }
         }
-        if ordinary_writable(path.as_path()) {
+        if !full_deny && ordinary_writable(path.as_path()) {
             restricted.push(path.clone());
         }
+    }
+    if deny_write.is_empty() {
+        policy.readwrite_paths = ordinary_write;
+        return Ok(protected_directories.into_values().collect());
     }
     for grant in ordinary_write {
         let path = AbsolutePathBuf::from_absolute_path_checked(&grant)?;
@@ -161,7 +192,7 @@ fn restrict_writes(
             .flat_map(Path::ancestors)
             .filter_map(Path::to_str)
             .any(|ancestor| {
-                paths.iter().any(|ceiling| {
+                deny_write.iter().any(|ceiling| {
                     ceiling
                         .to_str()
                         .is_some_and(|cap| windows_paths_equal_ignore_case(ancestor, cap))
@@ -192,6 +223,54 @@ fn restrict_writes(
         }
     }
     Ok(protected_directories.into_values().collect())
+}
+
+/// Hold a full-deny link before reading its destination. A separate denial must
+/// cover its direct target spelling and will guard that target's ancestors.
+fn pin_denied_reparse_point(
+    link: &Path,
+    suffix: &Path,
+    directory: bool,
+    deny: &[AbsolutePathBuf],
+    handles: &mut HashMap<PathBuf, OwnedHandle>,
+) -> io::Result<()> {
+    if !handles.contains_key(link) {
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(if directory {
+                FILE_TRAVERSE
+            } else {
+                FILE_READ_DATA
+            })
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(link)
+            .map_err(|_| {
+                io::Error::other(
+                    "Windows MXC could not pin a reparse point required by filesystem.deny",
+                )
+            })?;
+        handles.insert(link.to_path_buf(), handle.into());
+    }
+    let invalid =
+        || io::Error::other("Windows MXC cannot verify the reparse target of filesystem.deny");
+    let target = std::fs::read_link(link).map_err(|_| invalid())?;
+    let parent = link.parent().ok_or_else(invalid)?;
+    let mirror = AbsolutePathBuf::from_absolute_path_checked(parent.join(target).join(suffix))
+        .map_err(|_| invalid())?;
+    if mirror
+        .as_path()
+        .ancestors()
+        .filter_map(Path::to_str)
+        .any(|candidate| {
+            deny.iter()
+                .filter_map(|path| path.to_str())
+                .any(|path| windows_paths_equal_ignore_case(path, candidate))
+        })
+    {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
 }
 
 fn resolve_grant(path: &AbsolutePathBuf) -> io::Result<AbsolutePathBuf> {
@@ -254,10 +333,14 @@ pub(super) fn run(environment: Option<HashMap<String, String>>) -> Result<i32> {
         &volumes,
         &platform_read_roots()?,
     )?;
+    if command.deny.is_empty() && command.deny_write.is_empty() {
+        return crate::native::launch(&request);
+    }
+    let _protected_directories =
+        apply_filesystem_ceiling(&mut request.policy, &command.deny, &command.deny_write)?;
     if command.deny_write.is_empty() {
         return crate::native::launch(&request);
     }
-    let _protected_directories = restrict_writes(&mut request.policy, &command.deny_write)?;
     request.policy = crate::policy::normalize_policy(request.policy).map_err(|_| {
         anyhow::anyhow!("Windows MXC could not verify filesystem.deny_write path identities")
     })?;

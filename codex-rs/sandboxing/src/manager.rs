@@ -271,6 +271,7 @@ impl std::error::Error for SandboxTransformError {
 #[derive(Clone, Default)]
 pub struct SandboxManager {
     linux_sandbox_pid_namespace: LinuxSandboxPidNamespace,
+    windows_deny: Vec<AbsolutePathBuf>,
     windows_deny_write: Vec<AbsolutePathBuf>,
     #[cfg(target_os = "macos")]
     seatbelt_profile: MacosSeatbeltProfile,
@@ -287,6 +288,7 @@ impl SandboxManager {
     pub fn for_file_system_helpers() -> Self {
         Self {
             linux_sandbox_pid_namespace: LinuxSandboxPidNamespace::default(),
+            windows_deny: Vec::new(),
             windows_deny_write: Vec::new(),
             #[cfg(target_os = "macos")]
             seatbelt_profile: MacosSeatbeltProfile::FileSystemHelper,
@@ -301,10 +303,15 @@ impl SandboxManager {
         self
     }
 
-    /// Restrict writes after MXC materializes every ordinary grant.
+    /// Preserve filesystem ceiling identities after MXC materializes ordinary grants.
     #[cfg(windows)]
-    pub fn with_windows_deny_write(mut self, paths: Vec<AbsolutePathBuf>) -> Self {
-        self.windows_deny_write = paths;
+    pub fn with_windows_filesystem_ceiling(
+        mut self,
+        deny: Vec<AbsolutePathBuf>,
+        deny_write: Vec<AbsolutePathBuf>,
+    ) -> Self {
+        self.windows_deny = deny;
+        self.windows_deny_write = deny_write;
         self
     }
 
@@ -434,6 +441,7 @@ impl SandboxManager {
                             command: argv,
                             permission_profile: &pending.effective_permission_profile,
                             sandbox_policy_cwd: pending.native_sandbox_policy_cwd.as_path(),
+                            deny: &self.windows_deny,
                             deny_write: &self.windows_deny_write,
                             managed_network: managed_network.as_ref(),
                             env: &mut command.env,

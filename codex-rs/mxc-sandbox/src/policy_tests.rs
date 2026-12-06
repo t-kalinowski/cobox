@@ -152,6 +152,7 @@ fn entry(path: &Path, access: FileSystemAccessMode) -> Result<FileSystemSandboxE
 fn command(permissions: &PermissionProfile, cwd: &Path) -> MxcCommand {
     MxcCommand {
         permissions: permissions.clone(),
+        deny: Vec::new(),
         deny_write: Vec::new(),
         sandbox_policy_cwd: cwd.to_owned(),
         managed_network: None,
@@ -179,6 +180,7 @@ fn wrapper_preserves_exact_argv_and_separate_command_cwd() -> Result<()> {
     let wrapped = create_command_args(CreateMxcCommandArgsParams {
         command: argv.clone(),
         permission_profile: &profile,
+        deny: &[],
         deny_write: &[],
         sandbox_policy_cwd: root.path(),
         managed_network: None,
@@ -460,6 +462,7 @@ fn managed_network_allows_authorized_loopback_without_lan_or_dns_access() -> Res
     create_command_args(CreateMxcCommandArgsParams {
         command: vec!["program.exe".to_owned()],
         permission_profile: &profile,
+        deny: &[],
         deny_write: &[],
         sandbox_policy_cwd: root.path(),
         managed_network: Some(&proxy),
@@ -518,6 +521,7 @@ fn invalid_managed_network_is_rejected_at_both_boundaries() -> Result<()> {
             create_command_args(CreateMxcCommandArgsParams {
                 command: Vec::new(),
                 permission_profile: &profile,
+                deny: &[],
                 deny_write: &[],
                 sandbox_policy_cwd: cwd,
                 managed_network: Some(&proxy),

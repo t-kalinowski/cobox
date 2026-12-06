@@ -45,6 +45,8 @@ fn validate_managed_network(network: &ManagedNetworkSandboxContext) -> Result<()
 #[derive(Serialize, Deserialize)]
 struct MxcCommand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deny: Vec<AbsolutePathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deny_write: Vec<AbsolutePathBuf>,
     permissions: PermissionProfile,
     sandbox_policy_cwd: PathBuf,
@@ -59,6 +61,7 @@ struct MxcCommand {
 pub struct CreateMxcCommandArgsParams<'a> {
     pub command: Vec<String>,
     pub permission_profile: &'a PermissionProfile,
+    pub deny: &'a [AbsolutePathBuf],
     pub deny_write: &'a [AbsolutePathBuf],
     pub sandbox_policy_cwd: &'a Path,
     pub managed_network: Option<&'a ManagedNetworkSandboxContext>,
@@ -71,6 +74,7 @@ pub fn create_command_args(args: CreateMxcCommandArgsParams<'_>) -> Result<Vec<S
     let CreateMxcCommandArgsParams {
         command,
         permission_profile,
+        deny,
         deny_write,
         sandbox_policy_cwd,
         managed_network,
@@ -85,6 +89,7 @@ pub fn create_command_args(args: CreateMxcCommandArgsParams<'_>) -> Result<Vec<S
     transport::encode(
         &MxcCommand {
             permissions: permission_profile.clone(),
+            deny: deny.to_vec(),
             deny_write: deny_write.to_vec(),
             sandbox_policy_cwd: sandbox_policy_cwd.to_owned(),
             managed_network: managed_network.cloned(),

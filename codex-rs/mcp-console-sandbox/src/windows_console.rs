@@ -150,7 +150,8 @@ pub(crate) fn run() -> Result<i32> {
             });
             let target_environment =
                 crate::windows_target::encode(request.command, request.environment)?;
-            let manager = SandboxManager::default().with_windows_deny_write(ceiling.deny_write);
+            let manager = SandboxManager::default()
+                .with_windows_filesystem_ceiling(ceiling.deny, ceiling.deny_write);
             let mut prepared = manager.transform(SandboxTransformRequest {
                 command: SandboxCommand {
                     program: executable.clone().into_os_string(),

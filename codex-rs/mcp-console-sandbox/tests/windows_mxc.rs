@@ -149,6 +149,64 @@ Write-Output 'access checked'
 }
 
 #[test]
+fn full_filesystem_ceiling_keeps_parent_stable_and_sibling_writable() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let parent = root.join("editable");
+    std::fs::create_dir(&parent)?;
+    let protected = parent.join("note");
+    let sibling = parent.join("sibling");
+    std::fs::write(&protected, "protected")?;
+    let junction = root.join("editable-link");
+    let created = Command::new("cmd.exe")
+        .current_dir(&root)
+        .args(["/d", "/c", "mklink", "/J", "editable-link", "editable"])
+        .output()?;
+    anyhow::ensure!(created.status.success(), "create junction: {created:?}");
+    for (ceiling, ancestor) in [
+        (json!({"deny":[protected]}), &parent),
+        (
+            json!({"deny":[protected],"deny_write":[protected]}),
+            &parent,
+        ),
+        (json!({"deny":[junction.join("note")]}), &junction),
+    ] {
+        let policy = json!({"extends":":workspace", "workspace":root, "network":"restricted",
+            "permission_ceiling":{"filesystem":ceiling}});
+        let run = || -> Result<_> {
+            Ok(console(policy.clone())?
+                .current_dir(&root)
+                .arg(r"echo allowed>editable\sibling")
+                .output()?)
+        };
+        // A host handle requesting delete access conflicts with an ancestor
+        // lease. Opening and closing it does not modify the directory.
+        let hold = std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(ancestor)?;
+        let busy = run()?;
+        assert_eq!(busy.status.code(), Some(1), "{busy:?}");
+        assert!(busy.stdout.is_empty() && !sibling.exists());
+        drop(hold);
+        let ready = run()?;
+        assert!(ready.status.success(), "{ready:?}");
+        assert_eq!(std::fs::read(&sibling)?, b"allowed\r\n");
+        assert_eq!(std::fs::read(&protected)?, b"protected");
+        std::fs::remove_file(&sibling)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn filesystem_write_ceiling_rejects_unstable_paths_before_launch() -> Result<()> {
     if !mxc_support::available()? {
         return Ok(());
