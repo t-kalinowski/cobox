@@ -69,6 +69,46 @@ async fn executor_domain_filter_intersects_hostnames_and_honors_denials() -> Res
 }
 
 #[tokio::test]
+async fn executor_domain_filter_matches_ipv6_addresses_and_preserves_scope() -> Result<()> {
+    let expanded = "2001:0DB8:0000:0000:0000:0000:0000:0001";
+    let compressed = "2001:db8::1";
+    let state = filtered_state(&[expanded], Some(&[compressed]), &[])?;
+    for candidate in [expanded, compressed] {
+        assert_eq!(
+            state.host_blocked(candidate, /*port*/ 443).await?,
+            HostBlockDecision::Allowed
+        );
+    }
+    let state = filtered_state(&["*"], None, &[expanded, "[fe80::1%25labA]"])?;
+    for candidate in [compressed, "[FE80:0:0:0:0:0:0:1%labA]"] {
+        assert_eq!(
+            state.host_blocked(candidate, /*port*/ 443).await?,
+            HostBlockDecision::Blocked(HostBlockReason::Denied)
+        );
+    }
+    for candidate in ["fe80::1%labB", "fe80::1%laba", "fe80::1"] {
+        assert_eq!(
+            state.host_blocked(candidate, /*port*/ 443).await?,
+            HostBlockDecision::Allowed
+        );
+    }
+    let state = filtered_state(&["*"], None, &["[fe80::1%25250]", "fe80::2%25"])?;
+    for candidate in ["fe80::1%250", "[fe80::1%25250]", "[fe80::2%2525]"] {
+        assert_eq!(
+            state.host_blocked(candidate, /*port*/ 443).await?,
+            HostBlockDecision::Blocked(HostBlockReason::Denied)
+        );
+    }
+    for candidate in ["fe80::1%0", "fe80::2", "fe80::2%250"] {
+        assert_eq!(
+            state.host_blocked(candidate, /*port*/ 443).await?,
+            HostBlockDecision::Allowed
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn filtered_proxy_keeps_its_filter_local_to_the_launch() -> Result<()> {
     let state = Arc::new(filtered_state(&["*"], Some(&["*.example.com"]), &[])?);
     let proxy = NetworkProxy::builder()

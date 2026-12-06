@@ -99,8 +99,12 @@ impl DomainPatternSet {
     }
 
     pub fn is_match(&self, host: impl AsRef<str>) -> bool {
-        let host = host.as_ref().as_bytes();
-        self.patterns.iter().any(|pattern| matches(pattern, host))
+        let host = host.as_ref();
+        // DNS names are case-insensitive; an interface identifier is not.
+        let fold_until = unscoped_ip_literal(host).map_or(host.len(), str::len);
+        self.patterns
+            .iter()
+            .any(|pattern| matches(pattern, host.as_bytes(), fold_until))
     }
 }
 
@@ -110,7 +114,15 @@ pub fn normalize_host(host: &str) -> String {
     if host.starts_with('[')
         && let Some(end) = host.find(']')
     {
-        return normalize_dns_host_or_ip_literal(&host[1..end]);
+        let literal = &host[1..end];
+        // URI literals encode the zone delimiter. The normalized host is
+        // unbracketed, so subsequent comparisons preserve a zone such as "250".
+        if let Some((ip, scope)) = literal.split_once("%25")
+            && let Ok(ip) = ip.parse::<Ipv6Addr>()
+        {
+            return format!("{ip}%{scope}");
+        }
+        return normalize_dns_host_or_ip_literal(literal);
     }
 
     // The proxy stack should typically hand us a host without a port, but be
@@ -126,32 +138,22 @@ pub fn normalize_host(host: &str) -> String {
 }
 
 fn normalize_dns_host_or_ip_literal(host: &str) -> String {
-    let host = host.to_ascii_lowercase();
-    let host = host.trim_end_matches('.');
-    if let Some(ip) = normalize_ip_literal(host) {
-        return ip;
+    if let Some((ip, scope)) = host.split_once('%')
+        && let Ok(ip) = ip.parse::<IpAddr>()
+    {
+        return format!("{ip}%{scope}");
     }
-    host.to_string()
+    let host = host.trim_end_matches('.');
+    match host.parse::<IpAddr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => host.to_ascii_lowercase(),
+    }
 }
 
 pub(crate) fn unscoped_ip_literal(host: &str) -> Option<&str> {
     let (ip, _) = host.split_once('%')?;
     ip.parse::<IpAddr>().ok()?;
     Some(ip)
-}
-
-fn normalize_ip_literal(host: &str) -> Option<String> {
-    if host.parse::<IpAddr>().is_ok() {
-        return Some(host.to_string());
-    }
-    for delimiter in ["%25", "%"] {
-        if let Some((ip, scope)) = host.split_once(delimiter)
-            && ip.parse::<IpAddr>().is_ok()
-        {
-            return Some(format!("{ip}%{scope}"));
-        }
-    }
-    None
 }
 
 fn normalize_pattern(pattern: &str) -> String {
@@ -204,7 +206,7 @@ fn expand_domain_pattern(pattern: &str) -> Vec<String> {
 
 // Only the latest star needs retrying: it can absorb any extension that an earlier star could.
 // Its retry position advances monotonically, bounding work by O(pattern length * host length).
-fn matches(pattern: &[u8], host: &[u8]) -> bool {
+fn matches(pattern: &[u8], host: &[u8], fold_until: usize) -> bool {
     let (mut p, mut h) = (0, 0);
     let mut star = None;
     while h < host.len() {
@@ -213,7 +215,11 @@ fn matches(pattern: &[u8], host: &[u8]) -> bool {
                 star = Some((p + 1, h));
                 p += 1;
             }
-            Some(c) if *c == b'?' || c.eq_ignore_ascii_case(&host[h]) => {
+            Some(c)
+                if *c == b'?'
+                    || *c == host[h]
+                    || (h < fold_until && c.eq_ignore_ascii_case(&host[h])) =>
+            {
                 p += 1;
                 h += 1;
             }

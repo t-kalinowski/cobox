@@ -158,7 +158,7 @@ fn matcher_agrees_with_independent_dynamic_program_for_short_inputs() {
     for pattern in words(&[b'a', 0xc3, 0xa9, b'?', b'*'], /*max_len*/ 4) {
         for host in words(&[b'a', 0xc3, 0xa9], /*max_len*/ 5) {
             assert_eq!(
-                matches(&pattern, &host),
+                matches(&pattern, &host, host.len()),
                 reference(&pattern, &host),
                 "{pattern:?} / {host:?}"
             );
@@ -170,11 +170,15 @@ fn matcher_agrees_with_independent_dynamic_program_for_short_inputs() {
 fn adversarial_retries_and_empty_boundaries() {
     let pattern = format!("*{}b", "a".repeat(1024)).into_bytes();
     let host = vec![b'a'; 4096];
-    assert!(!matches(&pattern, &host));
+    assert!(!matches(&pattern, &host, host.len()));
     let pattern = format!("{}b", "*a".repeat(1024)).into_bytes();
-    assert!(!matches(&pattern, &host));
+    assert!(!matches(&pattern, &host, host.len()));
     assert_eq!(
-        (matches(&[], &[]), matches(b"*", &[]), matches(b"?", &[])),
+        (
+            matches(&[], &[], /*fold_until*/ 0),
+            matches(b"*", &[], /*fold_until*/ 0),
+            matches(b"?", &[], /*fold_until*/ 0)
+        ),
         (true, true, false)
     );
     assert!(!compile_allowlist(&[]).unwrap().is_match("host"));
@@ -235,4 +239,12 @@ fn normalize_host_preserves_ipv6_scope_ids() {
     assert_eq!(normalize_host("fe80::1%lo0"), "fe80::1%lo0");
     assert_eq!(normalize_host("[fe80::1%lo0]"), "fe80::1%lo0");
     assert_eq!(normalize_host("[fe80::1%25lo0]"), "fe80::1%lo0");
+    for (host, normalized) in [
+        ("[fe80:0:0:0:0:0:0:1%2525]:443", "fe80::1%25"),
+        ("fe80:0:0:0:0:0:0:1%250", "fe80::1%250"),
+        ("[FE80::1%25LabA]", "fe80::1%LabA"),
+    ] {
+        assert_eq!(normalize_host(host), normalized);
+        assert_eq!(normalize_host(normalized), normalized);
+    }
 }
