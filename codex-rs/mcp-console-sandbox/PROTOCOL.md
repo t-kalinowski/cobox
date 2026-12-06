@@ -86,8 +86,8 @@ including the referenced directory of a read-only Git pointer. If the read-only
 rule names an alias under a denied directory but the alias resolves outside it,
 the runner rejects the policy before launch because masking the alias would
 also mask the independent target.
-When an ordinary directory mask already covers a ceiling
-deny, Linux omits the redundant mount. If a narrower writable grant reopens
+When a directory mask already covers a deny, Linux omits the redundant mount,
+including when a stable alias names the same masked subtree. If a narrower writable grant reopens
 the subtree, Linux installs the ceiling mask after that grant. Nested read-only
 grants retain the native setup behavior described below.
 A required private-storage tree overlapping either list is a setup error.

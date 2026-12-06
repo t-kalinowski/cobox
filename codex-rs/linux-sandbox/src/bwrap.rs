@@ -694,25 +694,31 @@ fn create_filesystem_args(
         .collect();
     // A denied sibling of a reopened subtree stays under the parent's mask.
     // Process it with that parent unless a bind reaches its physical path.
-    let (covered_before_writes, mut masks_after_writable_binds): (Vec<_>, Vec<_>) =
-        unreadable_roots
-            .iter()
-            .filter(|path| {
-                !allowed_write_paths
-                    .iter()
-                    .any(|root| path.starts_with(root) || root.starts_with(path))
-            })
-            .cloned()
-            .partition(|path| {
-                masks_before_writable_binds
+    let masked_targets: Vec<_> = masks_before_writable_binds
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    let (covered_before_writes, masks_after_writable_binds): (Vec<_>, Vec<_>) = unreadable_roots
+        .iter()
+        .filter(|path| {
+            !allowed_write_paths
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+        })
+        .cloned()
+        .partition(|path| {
+            path.canonicalize().is_ok_and(|target| {
+                (masks_before_writable_binds
                     .iter()
                     .any(|parent| path.starts_with(parent))
-                    && path.canonicalize().is_ok_and(|target| {
-                        !allowed_write_paths
-                            .iter()
-                            .any(|root| target.starts_with(root) || root.starts_with(&target))
-                    })
-            });
+                    || masked_targets
+                        .iter()
+                        .any(|parent| target.starts_with(parent)))
+                    && !allowed_write_paths
+                        .iter()
+                        .any(|root| target.starts_with(root) || root.starts_with(&target))
+            })
+        });
     masks_before_writable_binds.extend(covered_before_writes);
     let mut grant_modes: HashMap<PathBuf, FileSystemAccessMode> = readable_roots
         .into_iter()
@@ -723,7 +729,7 @@ fn create_filesystem_args(
     }
     append_unreadable_roots_args(
         &mut bwrap_args,
-        &mut masks_before_writable_binds,
+        &masks_before_writable_binds,
         &allowed_write_paths,
         &grant_modes,
     )?;
@@ -897,7 +903,7 @@ fn create_filesystem_args(
         }
         append_unreadable_roots_args(
             &mut bwrap_args,
-            &mut nested_unreadable_roots,
+            &nested_unreadable_roots,
             &allowed_write_paths,
             &grant_modes,
         )?;
@@ -905,7 +911,7 @@ fn create_filesystem_args(
 
     append_unreadable_roots_args(
         &mut bwrap_args,
-        &mut masks_after_writable_binds,
+        &masks_after_writable_binds,
         &allowed_write_paths,
         &grant_modes,
     )?;
@@ -1509,13 +1515,19 @@ fn append_existing_empty_directory_args(
 /// group so every denial below that bind is installed again.
 fn append_unreadable_roots_args(
     bwrap_args: &mut BwrapArgs,
-    roots: &mut [PathBuf],
+    roots: &[PathBuf],
     allowed_write_paths: &[PathBuf],
     grant_modes: &HashMap<PathBuf, FileSystemAccessMode>,
 ) -> Result<()> {
-    roots.sort_by_key(|path| path_depth(path));
+    // A shallow alias may point below a deeper mask, or vice versa. Mount by
+    // physical depth so the containing directory is handled before its child.
+    let mut roots: Vec<_> = roots
+        .iter()
+        .map(|root| (root, canonical_target_if_symlinked_path(root)))
+        .collect();
+    roots.sort_by_key(|(path, target)| path_depth(target.as_deref().unwrap_or(path)));
     let mut masked_directories = HashSet::new();
-    for root in roots.iter() {
+    for (root, target) in roots {
         // Check the logical path even when an earlier mount covers it. Masking
         // the current target of a writable symlink cannot protect its name.
         if let Some(symlink) = first_writable_symlink_component_in_path(root, allowed_write_paths) {
@@ -1528,22 +1540,34 @@ fn append_unreadable_roots_args(
         // A narrower read grant requests access inside the directory mask.
         // Unlike a writable bind, this planner cannot reopen it later. Keep
         // the nested deny so the native setup rejection is preserved.
-        if let Some(mask) = root
-            .ancestors()
-            .find(|path| masked_directories.contains(*path))
-            && root
+        // A directory mask also covers existing children reached through a
+        // stable alias. Use both spellings for coverage, keeping the original
+        // destination for any mount that still needs to be installed.
+        let mut covered = false;
+        for path in std::iter::once(root.as_path()).chain(target.as_deref()) {
+            let Some(mask) = path.ancestors().find(|p| masked_directories.contains(*p)) else {
+                continue;
+            };
+            covered = true;
+            if path
                 .ancestors()
-                .take_while(|path| *path != mask)
+                .take_while(|p| *p != mask)
                 .skip(/*n*/ 1)
-                .find_map(|path| grant_modes.get(path))
-                != Some(&FileSystemAccessMode::Read)
-        {
+                .find_map(|p| grant_modes.get(p))
+                == Some(&FileSystemAccessMode::Read)
+            {
+                covered = false;
+                break;
+            }
+        }
+        if covered {
             continue;
         }
         if root.exists() {
             append_existing_unreadable_path_args(bwrap_args, root, allowed_write_paths)?;
             if root.is_dir() {
-                masked_directories.insert(root.as_path());
+                masked_directories.insert(root.clone());
+                masked_directories.extend(target);
             }
         } else if let Some(missing) = find_first_non_existent_component(root)
             && is_within_allowed_write_paths(&missing, allowed_write_paths)

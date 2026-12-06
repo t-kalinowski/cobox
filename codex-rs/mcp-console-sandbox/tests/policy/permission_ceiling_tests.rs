@@ -580,6 +580,64 @@ fn ceiling_preserves_native_validation_of_ordinary_logical_restrictions() {
 }
 
 #[test]
+fn full_ceiling_keeps_a_read_only_alias_beneath_an_existing_directory_mask() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for (alias_name, target_name, ordinary_mask) in [
+        ("alias", "private", false),
+        ("short", "store/deep/tree/private", false),
+        ("shared", "masked", true),
+    ] {
+        let target = root.join(target_name);
+        let alias = root.join(alias_name);
+        std::fs::create_dir_all(target.join("child")).unwrap();
+        std::fs::write(target.join("child/record"), "fixture").unwrap();
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let work = if ordinary_mask {
+            target.join("work")
+        } else {
+            root.join("work")
+        };
+        std::fs::create_dir_all(&work).unwrap();
+        let mut value = request(&[
+            "/bin/sh",
+            "-ec",
+            r#"test ! -e "$1/child/record"; test ! -e "$2/child/record"; echo ready > "$3/ready""#,
+            "sh",
+            alias.to_str().unwrap(),
+            target.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ]);
+        value["cwd"] = json!(root);
+        value["network"] = json!("enabled");
+        value["filesystem"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!({"path":{"type":"path","path":work},"access":"write"}),
+                json!({"path":{"type":"path","path":alias.join("child")},"access":"write"}),
+                json!({"path":{"type":"path","path":alias.join("child/record")},"access":"read"}),
+            ]);
+        let ceiling = if ordinary_mask {
+            value["filesystem"]["entries"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"path":{"type":"path","path":target},"access":"deny"}));
+            target.join("child")
+        } else {
+            target
+        };
+        value["permission_ceiling"] = json!({"filesystem":{"deny":[ceiling]}});
+        let output = run(frame(&value), &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(work.join("ready")).unwrap(),
+            "ready\n"
+        );
+    }
+}
+
+#[test]
 fn ordinary_deny_keeps_its_resolved_path_outside_the_ceiling() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
