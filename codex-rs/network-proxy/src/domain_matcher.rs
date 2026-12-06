@@ -138,10 +138,13 @@ pub fn normalize_host(host: &str) -> String {
 }
 
 fn normalize_dns_host_or_ip_literal(host: &str) -> String {
-    if let Some((ip, scope)) = host.split_once('%')
-        && let Ok(ip) = ip.parse::<IpAddr>()
-    {
-        return format!("{ip}%{scope}");
+    if let Some((address, scope)) = host.split_once('%') {
+        if let Ok(ip) = address.parse::<IpAddr>() {
+            return format!("{ip}%{scope}");
+        }
+        if address.contains(['*', '?']) {
+            return format!("{}%{scope}", address.to_ascii_lowercase());
+        }
     }
     let host = host.trim_end_matches('.');
     match host.parse::<IpAddr>() {
@@ -157,7 +160,7 @@ pub(crate) fn unscoped_ip_literal(host: &str) -> Option<&str> {
 }
 
 /// Canonical identity of a destination pattern, preserving wildcard prefixes and IPv6 zones.
-pub fn normalize_pattern(pattern: &str) -> String {
+pub(crate) fn normalize_pattern(pattern: &str) -> String {
     let pattern = pattern.trim();
     if pattern == "*" {
         return "*".to_string();

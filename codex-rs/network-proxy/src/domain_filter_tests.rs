@@ -178,6 +178,27 @@ fn managed_domain_rules_preserve_ipv6_zone_identity() {
     }
 }
 
+#[tokio::test]
+async fn scoped_destination_patterns_preserve_interface_case() -> Result<()> {
+    let state = filtered_state(&["*"], Some(&["FE80::*%LabA"]), &[])?;
+    assert_eq!(
+        state.host_blocked("fe80::1%LabA", 443).await?,
+        HostBlockDecision::Allowed
+    );
+    Ok(())
+}
+
+#[test]
+fn managed_allowlist_accepts_equivalent_bracketed_address_with_port() {
+    let mut config = NetworkProxyConfig::default();
+    config.set_allowed_domains(vec!["[2001:db8::1]:443".into()]);
+    let constraints = NetworkProxyConstraints {
+        allowed_domains: Some(vec!["2001:db8::1".into()]),
+        ..Default::default()
+    };
+    validate_policy_against_constraints(&config, &constraints).unwrap();
+}
+
 #[test]
 fn domain_filter_accepts_a_deny_only_unix_socket_map() -> Result<()> {
     let mut proxy = RemoteNetworkProxyConfig::from_effective_config(&NetworkProxyConfig {

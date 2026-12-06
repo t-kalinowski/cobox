@@ -179,23 +179,11 @@ impl DomainPattern {
 }
 
 fn parse_domain_for_constraints(domain: &str) -> String {
-    let domain = domain.trim().trim_end_matches('.');
-    if domain.is_empty() {
-        return String::new();
+    let host = normalize_host(domain);
+    if host.contains(['*', '?', '%']) || host.parse::<Ipv6Addr>().is_ok() {
+        return host;
     }
-    let host = if domain.starts_with('[') && domain.ends_with(']') {
-        &domain[1..domain.len().saturating_sub(1)]
-    } else {
-        domain
-    };
-    if host.contains('*')
-        || host.contains('?')
-        || host.contains('%')
-        || host.parse::<Ipv6Addr>().is_ok()
-    {
-        return normalize_host(domain);
-    }
-    match UrlHost::parse(host) {
+    match UrlHost::parse(&host) {
         Ok(host) => host.to_string(),
         Err(_) => String::new(),
     }
