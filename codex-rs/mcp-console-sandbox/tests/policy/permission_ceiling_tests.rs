@@ -782,3 +782,32 @@ fn ceiling_deny_below_an_intervening_read_grant_keeps_the_native_setup_error() {
         "{stderr}"
     );
 }
+
+#[test]
+fn literal_tilde_directory_in_ceiling_preserves_access_to_home() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let physical = root.join("data");
+    let alias = root.join("data-alias");
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
+    let literal = physical.join("~");
+    let home = std::env::home_dir().unwrap();
+    let mut value = request(&["/bin/test", "-r", home.to_str().unwrap()]);
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":alias},"access":"read"}));
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[literal]}});
+    let output = run(frame(&value), &[]);
+    assert!(
+        output.status.success(),
+        "missing literal directory: {output:?}"
+    );
+    std::fs::create_dir(&literal).unwrap();
+    let output = run(frame(&value), &[]);
+    assert!(
+        output.status.success(),
+        "existing literal directory: {output:?}"
+    );
+}

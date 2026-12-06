@@ -314,8 +314,8 @@ impl PermissionCeiling {
                 entries.push(concrete);
             }
         }
-        let deny = project_ceiling_paths(denied, &grant_aliases);
-        let mut deny_write = project_ceiling_paths(write_denied, &grant_aliases);
+        let deny = project_ceiling_paths(denied, &grant_aliases)?;
+        let mut deny_write = project_ceiling_paths(write_denied, &grant_aliases)?;
         deny_write.retain(|path| !deny.iter().any(|full| contains(full, path)));
         if !deny.is_empty() {
             for path in &deny {
@@ -344,7 +344,7 @@ fn resolve_ceiling_paths(field: &str, values: &[String]) -> Result<Vec<AbsoluteP
 fn project_ceiling_paths(
     paths: Vec<AbsolutePathBuf>,
     grant_aliases: &[(AbsolutePathBuf, AbsolutePathBuf)],
-) -> Vec<AbsolutePathBuf> {
+) -> Result<Vec<AbsolutePathBuf>> {
     let mut projected = Vec::new();
     for (logical, resolved) in grant_aliases {
         for path in &paths {
@@ -355,7 +355,7 @@ fn project_ceiling_paths(
                     .components()
                     .skip(resolved.as_path().components().count())
                     .collect();
-                projected.push(logical.join(suffix));
+                projected.push(join_literal_suffix(logical, &suffix)?);
             }
         }
     }
@@ -367,7 +367,14 @@ fn project_ceiling_paths(
         minimal.retain(|child| !contains(&path, child));
         minimal.push(path);
     }
-    minimal
+    Ok(minimal)
+}
+
+// AbsolutePathBuf::join treats a leading tilde as the user's home. A suffix
+// taken from a filesystem path already consists of literal components.
+fn join_literal_suffix(base: &AbsolutePathBuf, suffix: &Path) -> Result<AbsolutePathBuf> {
+    AbsolutePathBuf::from_absolute_path_checked(base.as_path().join(suffix))
+        .map_err(path_resolution_error)
 }
 
 fn literal_absolute_path(field: &str, index: usize, value: &str) -> Result<AbsolutePathBuf> {
@@ -513,7 +520,7 @@ fn resolve_existing_prefix(path: &AbsolutePathBuf, links: usize) -> Result<Absol
                         "a path component is not a directory"
                     );
                 }
-                return Ok(base.join(suffix));
+                return join_literal_suffix(&base, suffix);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match std::fs::symlink_metadata(ancestor) {
