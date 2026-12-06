@@ -79,6 +79,20 @@ fn main() -> anyhow::Result<()> {
         )?,
         "owner" => owner::run(args.next().context("runner executable")?)?,
         "lifecycle" => lifecycle::run(&args.next().context("lifecycle operation")?)?,
+        #[cfg(target_os = "linux")]
+        "filesystem-socket-policy" => {
+            let _local_pair = std::os::unix::net::UnixStream::pair()?;
+            // An invalid socket type cannot create endpoints. Seccomp rejects
+            // the VM family before the kernel validates the type.
+            let mut fds = [-1; 2];
+            let result = unsafe { libc::socketpair(libc::AF_VSOCK, -1, 0, fds.as_mut_ptr()) };
+            let error = std::io::Error::last_os_error();
+            anyhow::ensure!(
+                result == -1 && error.raw_os_error() == Some(libc::EPERM),
+                "expected the VM socket family to be denied: {error}"
+            );
+            println!("local pair allowed; VM family denied");
+        }
         "local-ipc" => {
             use std::fs::File;
             use std::net::Shutdown;

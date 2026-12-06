@@ -42,6 +42,27 @@ fn filesystem_denies_clamp_descendant_grants_and_unrestricted_profiles() {
 }
 
 #[test]
+fn unrestricted_ignores_discarded_grants_when_a_ceiling_is_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let regular_file = dir.path().join("regular");
+    std::fs::write(&regular_file, "fixture").unwrap();
+    let mut value = request(&["/bin/echo", "ready"]);
+    value["filesystem"] = json!({
+        "kind": "unrestricted",
+        "entries": [{"path": {"type": "path", "path": regular_file.join("ignored")}, "access": "read"}],
+    });
+    for ceiling in [
+        json!({}),
+        json!({"filesystem":{"deny_write":[regular_file]}}),
+    ] {
+        value["permission_ceiling"] = ceiling;
+        let output = run(frame(&value), &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"ready\n");
+    }
+}
+
+#[test]
 fn filesystem_denies_cover_symlink_grants_and_missing_descendants() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -290,20 +311,27 @@ fn unresolved_network_permissions_fail_before_target_start() {
 fn domain_rules_filter_the_requested_proxy() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
+    let response = serve_allowed_response(listener);
+    let mut value = fixture("proxy-get", &[&url]);
+    value["proxy"] = proxy_config();
+    value["proxy"]["allowLocalBinding"] = json!(false);
+    #[cfg(target_os = "macos")]
+    {
+        value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
+    }
     for domains in [json!({"deny":["127.0.0.1"]}), json!({"allow_only":[]})] {
-        let mut value = fixture("proxy-get", &[&url]);
-        value["proxy"] = proxy_config();
-        value["proxy"]["allowLocalBinding"] = json!(false);
         value["permission_ceiling"] =
             json!({"network":{"domains":domains,"deny_local_binding":true}});
-        #[cfg(target_os = "macos")]
-        {
-            value["macos_seatbelt_profile_extension"] = json!("(allow network*)");
-        }
         let output = run(frame(&value), &[]);
         assert!(output.status.success(), "{output:?}");
         assert!(output.stdout.starts_with(b"HTTP/1.1 403"), "{output:?}");
     }
+    value["permission_ceiling"] =
+        json!({"network":{"domains":{"allow_only":["127.0.0.1"]},"deny_local_binding":true}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.ends_with(b"allowed"), "{output:?}");
+    response.join().unwrap();
 }
 
 #[test]

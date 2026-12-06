@@ -2,33 +2,21 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn write_ceiling_installs_the_filesystem_socket_filter_with_open_networking() {
+fn write_ceiling_applies_the_restricted_filesystem_socket_policy_with_open_networking() {
     let dir = tempfile::tempdir().unwrap();
     let protected = dir.path().join("record");
     std::fs::write(&protected, "fixture").unwrap();
-    let mut value = request(&[
-        "/usr/bin/awk",
-        "$1 == \"Seccomp_filters:\" {print $2}",
-        "/proc/self/status",
-    ]);
+    let mut value = fixture("filesystem-socket-policy", &[]);
     value["network"] = json!("enabled");
-    let count = |value: &Value| {
-        let output = run(frame(value), &[]);
+    for filesystem in [value["filesystem"].clone(), json!({"kind":"unrestricted"})] {
+        value["filesystem"] = filesystem;
+        if value["filesystem"]["kind"] == "unrestricted" {
+            value["permission_ceiling"] = json!({"filesystem":{"deny_write":[protected]}});
+        }
+        let output = run(frame(&value), &[]);
         assert!(output.status.success(), "{output:?}");
-        std::str::from_utf8(&output.stdout)
-            .unwrap()
-            .trim()
-            .parse::<usize>()
-            .unwrap()
-    };
-
-    let read_only = count(&value);
-    value["filesystem"] = json!({"kind":"unrestricted"});
-    let unrestricted = count(&value);
-    assert_eq!(read_only, unrestricted + 1);
-
-    value["permission_ceiling"] = json!({"filesystem":{"deny_write":[protected]}});
-    assert_eq!(count(&value), read_only);
+        assert_eq!(output.stdout, b"local pair allowed; VM family denied\n");
+    }
 }
 
 #[test]
