@@ -25,14 +25,14 @@ pub fn check(denied: bool) -> Result<()> {
     let datagram = UdpSocket::bind("127.0.0.1:0");
     if denied {
         ensure!(
-            bound.as_ref().err().and_then(|error| error.raw_os_error()) == Some(libc::EPERM),
+            bound.as_ref().err().and_then(std::io::Error::raw_os_error) == Some(libc::EPERM),
             "expected bind to be denied: {bound:?}"
         );
         ensure!(
             datagram
                 .as_ref()
                 .err()
-                .and_then(|error| error.raw_os_error())
+                .and_then(std::io::Error::raw_os_error)
                 == Some(libc::EPERM),
             "expected datagram bind to be denied: {datagram:?}"
         );

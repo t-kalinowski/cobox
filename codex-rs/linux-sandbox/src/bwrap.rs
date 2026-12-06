@@ -645,7 +645,7 @@ fn create_filesystem_args(
 
         let mut readable_roots: BTreeSet<PathBuf> = readable_roots
             .iter()
-            .map(|path| path.to_path_buf())
+            .map(AbsolutePathBuf::to_path_buf)
             .collect();
         if file_system_sandbox_policy.include_platform_defaults() {
             readable_roots.extend(

@@ -138,7 +138,7 @@ fn apply_filesystem_ceiling(
                         ancestor,
                         path.as_path()
                             .strip_prefix(ancestor)
-                            .expect("path ancestor"),
+                            .map_err(io::Error::other)?,
                         meta.is_dir(),
                         deny,
                         &mut protected_directories,
@@ -280,7 +280,7 @@ fn resolve_grant(path: &AbsolutePathBuf) -> io::Result<AbsolutePathBuf> {
                 let suffix = path
                     .as_path()
                     .strip_prefix(ancestor)
-                    .expect("path ancestor");
+                    .map_err(io::Error::other)?;
                 return Ok(base.join(suffix));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
