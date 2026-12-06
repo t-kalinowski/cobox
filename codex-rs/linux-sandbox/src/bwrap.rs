@@ -1570,13 +1570,13 @@ fn append_unreadable_roots_args(
 ) -> Result<()> {
     // A shallow alias may point below a deeper mask, or vice versa. Mount by
     // physical depth so the containing directory is handled before its child.
-    let mut roots: Vec<_> = roots
+    let mut ordered: Vec<_> = roots
         .iter()
         .map(|root| (root, canonical_target_if_symlinked_path(root)))
         .collect();
-    roots.sort_by_key(|(path, target)| path_depth(target.as_deref().unwrap_or(path)));
+    ordered.sort_by_key(|(path, target)| path_depth(target.as_deref().unwrap_or(path)));
     let mut masked_directories = HashSet::new();
-    for (root, target) in roots {
+    for (root, target) in ordered {
         // Check the logical path even when an earlier mount covers it. Masking
         // the current target of a writable symlink cannot protect its name.
         if let Some(symlink) = first_writable_symlink_component_in_path(root, allowed_write_paths) {
@@ -1615,6 +1615,20 @@ fn append_unreadable_roots_args(
             }
         }
         if covered {
+            continue;
+        }
+        // In a host-root view an immutable file symlink already names its
+        // target's mask. Bubblewrap cannot mount bind-data onto the link
+        // itself. Keep the logical mask in views that materialize read grants
+        // separately or use the synthetic device tree.
+        if grant_modes.contains_key(Path::new("/"))
+            && ceiling_deny.contains(root)
+            && root.is_symlink()
+            && !root.starts_with("/dev")
+            && let Some(target) = &target
+            && target.is_file()
+            && roots.contains(target)
+        {
             continue;
         }
         if root.exists() {

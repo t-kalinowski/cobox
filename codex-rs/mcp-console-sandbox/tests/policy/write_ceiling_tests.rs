@@ -67,6 +67,22 @@ fn full_ceiling_retains_writable_ancestors_of_a_denied_path() {
 }
 
 #[test]
+fn full_ceiling_on_a_stable_file_alias_preserves_an_unrelated_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let target = root.join("document");
+    let alias = root.join("shortcut");
+    std::fs::write(&target, "fixture").unwrap();
+    std::os::unix::fs::symlink("document", &alias).unwrap();
+    let mut value = request(&["/bin/echo", "unrelated command ran"]);
+    value["network"] = json!("enabled");
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[alias]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"unrelated command ran\n");
+}
+
+#[test]
 fn full_ceiling_reports_a_writable_symlink_without_disclosing_its_name() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
