@@ -6,6 +6,7 @@
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::ensure;
+use codex_utils_string::normalize_ip_literal;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::net::Ipv6Addr;
@@ -20,6 +21,7 @@ pub(crate) enum GlobalWildcard {
 #[derive(Clone)]
 pub struct DomainPatternSet {
     patterns: Arc<[Vec<u8>]>,
+    has_ipv6_wildcard: bool,
 }
 
 impl DomainPatternSet {
@@ -93,7 +95,11 @@ impl DomainPatternSet {
                 compiled.push(candidate.into_bytes());
             }
         }
+        let has_ipv6_wildcard = compiled
+            .iter()
+            .any(|p| p.contains(&b':') && (p.contains(&b'*') || p.contains(&b'?')));
         Ok(Self {
+            has_ipv6_wildcard,
             patterns: compiled.into(),
         })
     }
@@ -102,9 +108,27 @@ impl DomainPatternSet {
         let host = host.as_ref();
         // DNS names are case-insensitive; an interface identifier is not.
         let fold_until = unscoped_ip_literal(host).map_or(host.len(), str::len);
-        self.patterns
+        if self
+            .patterns
             .iter()
             .any(|pattern| matches(pattern, host.as_bytes(), fold_until))
+        {
+            return true;
+        }
+        // A literal prefix in a glob may extend into the zero groups hidden
+        // by IPv6 compression. Also match IP globs against all eight hextets.
+        if self.has_ipv6_wildcard {
+            let (address, zone) = host.split_at(fold_until);
+            if let Ok(ip) = address.parse::<Ipv6Addr>() {
+                let mut expanded = ip.segments().map(|part| format!("{part:x}")).join(":");
+                let address_len = expanded.len();
+                expanded.push_str(zone);
+                return self.patterns.iter().any(|pattern| {
+                    pattern.contains(&b':') && matches(pattern, expanded.as_bytes(), address_len)
+                });
+            }
+        }
+        false
     }
 }
 
@@ -115,14 +139,8 @@ pub fn normalize_host(host: &str) -> String {
         && let Some(end) = host.find(']')
     {
         let literal = &host[1..end];
-        // URI literals encode the zone delimiter. The normalized host is
-        // unbracketed, so subsequent comparisons preserve a zone such as "250".
-        if let Some((ip, scope)) = literal.split_once("%25")
-            && let Ok(ip) = ip.parse::<Ipv6Addr>()
-        {
-            return format!("{ip}%{scope}");
-        }
-        return normalize_dns_host_or_ip_literal(literal);
+        return normalize_ip_literal(literal, /*bracketed*/ true)
+            .unwrap_or_else(|| normalize_dns_host_or_ip_literal(literal));
     }
 
     // The proxy stack should typically hand us a host without a port, but be
@@ -138,19 +156,39 @@ pub fn normalize_host(host: &str) -> String {
 }
 
 fn normalize_dns_host_or_ip_literal(host: &str) -> String {
-    if let Some((address, scope)) = host.split_once('%') {
-        if let Ok(ip) = address.parse::<IpAddr>() {
-            return format!("{ip}%{scope}");
-        }
-        if address.contains(['*', '?']) {
-            return format!("{}%{scope}", address.to_ascii_lowercase());
-        }
+    // A dot can be part of an interface name.
+    let host = if host.contains('%') {
+        host
+    } else {
+        host.trim_end_matches('.')
+    };
+    if let Some(ip) = normalize_ip_literal(host, /*bracketed*/ false) {
+        return ip;
     }
-    let host = host.trim_end_matches('.');
-    match host.parse::<IpAddr>() {
-        Ok(ip) => ip.to_string(),
-        Err(_) => host.to_ascii_lowercase(),
+    let (address, zone) = host
+        .split_once('%')
+        .map_or((host, None), |(ip, zone)| (ip, Some(zone)));
+    if address.contains(['*', '?']) && (address.contains(':') || zone.is_some()) {
+        let mut normalized = address
+            .split(':')
+            .map(|part| {
+                if part.starts_with('0')
+                    && part.len() <= 4
+                    && let Ok(hextet) = u16::from_str_radix(part, 16)
+                {
+                    return format!("{hextet:x}");
+                }
+                part.to_ascii_lowercase()
+            })
+            .collect::<Vec<_>>()
+            .join(":");
+        if let Some(zone) = zone {
+            normalized.push('%');
+            normalized.push_str(zone);
+        }
+        return normalized;
     }
+    host.to_ascii_lowercase()
 }
 
 pub(crate) fn unscoped_ip_literal(host: &str) -> Option<&str> {

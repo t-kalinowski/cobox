@@ -27,6 +27,31 @@ fn filtered_state(
 }
 
 #[tokio::test]
+async fn ipv6_wildcard_prefixes_match_equivalent_destination_spellings() -> Result<()> {
+    let state = filtered_state(&["*"], Some(&["2001:0db8:*"]), &["2001:0db8:0001:*"])?;
+    for host in ["2001:db8::17", "[2001:0DB8:0:0:0:0:0:17]"] {
+        assert_eq!(
+            state.host_blocked(host, 443).await?,
+            HostBlockDecision::Allowed
+        );
+    }
+    assert_eq!(
+        state.host_blocked("2001:db8:1::17", 443).await?,
+        HostBlockDecision::Blocked(HostBlockReason::Denied)
+    );
+    let zero_prefix = filtered_state(&["*"], Some(&["2001:0db8:0000:*"]), &[])?;
+    assert_eq!(
+        zero_prefix.host_blocked("2001:db8::17", 443).await?,
+        HostBlockDecision::Allowed
+    );
+    assert_eq!(
+        zero_prefix.host_blocked("2001:db8:1::17", 443).await?,
+        HostBlockDecision::Blocked(HostBlockReason::Denied)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn executor_domain_filter_intersects_hostnames_and_honors_denials() -> Result<()> {
     let state = filtered_state(
         &["api?.posit.co"],

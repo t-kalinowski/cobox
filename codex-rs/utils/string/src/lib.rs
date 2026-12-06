@@ -10,6 +10,24 @@ pub use truncate::truncate_middle_chars;
 pub use truncate::truncate_middle_with_marker;
 pub use truncate::truncate_middle_with_token_budget;
 
+/// Canonical IP spelling for network rules and destinations. Only a bracketed
+/// URI literal encodes the zone delimiter; the interface name is case-sensitive.
+pub fn normalize_ip_literal(literal: &str, bracketed: bool) -> Option<String> {
+    if let Some((address, zone)) = literal.split_once('%') {
+        let ip: std::net::Ipv6Addr = address.parse().ok()?;
+        let zone = if bracketed {
+            zone.strip_prefix("25").unwrap_or(zone)
+        } else {
+            zone
+        };
+        return Some(format!("{ip}%{zone}"));
+    }
+    literal
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
 // Truncate a &str to a byte budget at a char boundary (prefix)
 #[inline]
 pub fn take_bytes_at_char_boundary(s: &str, maxb: usize) -> &str {
