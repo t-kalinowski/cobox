@@ -937,6 +937,10 @@ impl NetworkProxy {
         &self,
         local_binding_policy: crate::LocalBindingPolicy,
     ) -> Result<crate::RemoteNetworkProxyLaunchConfig> {
+        anyhow::ensure!(
+            !self.state.has_domain_filter(),
+            "cannot export an executor-local domain filter in a remote proxy configuration"
+        );
         let (mut config, brokerage_created_default_allowlist, _) =
             self.state.current_cfg_with_brokerage_provenance().await?;
         // Proxy enablement and credential brokerage remain controller-owned.
@@ -1149,6 +1153,12 @@ impl NetworkProxy {
             runtime_settings.allow_local_binding,
             runtime_settings.mitm_ca_trust_bundle.as_ref(),
         );
+        if self.state.has_domain_filter() {
+            // Local servers may still bind, but clients must bring even local
+            // destinations through the proxy for the launcher's domain check.
+            set_env_keys(&mut env, NO_PROXY_ENV_KEYS, "");
+            env.remove("YARN_NO_PROXY");
+        }
         let credential_environment_id = environment_id.or_else(|| {
             self.execution_scope
                 .as_ref()

@@ -720,6 +720,58 @@ fn requirements_denied_domains_are_a_baseline_for_default_mode() {
 }
 
 #[test]
+fn requirements_keep_distinct_ipv6_interface_names_in_the_denylist() {
+    let mut config = NetworkProxyConfig::default();
+    config.set_denied_domains(vec!["fe80::1%eth0".to_string()]);
+    let requirements = NetworkConstraints {
+        domains: Some(domain_permissions([(
+            "fe80::1%ETH0",
+            NetworkDomainPermissionToml::Deny,
+        )])),
+        ..Default::default()
+    };
+    let spec = NetworkProxySpec::from_config_and_constraints(
+        config,
+        Some(requirements),
+        &PermissionProfile::workspace_write(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        spec.config.denied_domains(),
+        Some(vec!["fe80::1%ETH0".to_string(), "fe80::1%eth0".to_string()])
+    );
+}
+
+#[test]
+fn requirements_merge_retains_raw_patterns_for_validation() {
+    let mut config = NetworkProxyConfig::default();
+    config.set_denied_domains(vec!["example.com:{a,b}".to_string()]);
+    let requirements = NetworkConstraints {
+        domains: Some(domain_permissions([(
+            "example.com",
+            NetworkDomainPermissionToml::Deny,
+        )])),
+        ..Default::default()
+    };
+    let spec = NetworkProxySpec::from_config_and_constraints(
+        config,
+        Some(requirements),
+        &PermissionProfile::workspace_write(),
+    )
+    .unwrap();
+    let result =
+        codex_network_proxy::build_config_state(spec.config, spec.constraints, Platform::native());
+    assert!(
+        result
+            .err()
+            .expect("invalid raw rule must be rejected")
+            .to_string()
+            .contains("unsupported domain pattern syntax")
+    );
+}
+
+#[test]
 fn requirements_denylist_expansion_keeps_user_entries_mutable() {
     let mut config = NetworkProxyConfig::default();
     config.set_denied_domains(vec!["blocked.example.com".to_string()]);

@@ -1,3 +1,10 @@
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "fixtures/filesystem_denies.rs"]
+mod filesystem_denies;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "fixtures/local_binding.rs"]
+mod local_binding;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
     use anyhow::Context;
@@ -35,6 +42,17 @@ fn main() -> anyhow::Result<()> {
     }
     let operation = args.next().context("fixture operation")?;
     match operation.as_str() {
+        "probe-filesystem-denies" => filesystem_denies::run(args)?,
+        "probe-local-binding" => local_binding::run(args)?,
+        "probe-denied-connect" => {
+            let address = args.next().context("denied address")?.parse()?;
+            println!("started");
+            anyhow::ensure!(
+                TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3)).is_err(),
+                "direct connection bypassed the network policy"
+            );
+            println!("denied");
+        }
         "probe-write" => match std::fs::write(args.next().context("probe path")?, b"escaped") {
             Ok(()) => println!("write allowed"),
             Err(error)
@@ -61,6 +79,20 @@ fn main() -> anyhow::Result<()> {
         )?,
         "owner" => owner::run(args.next().context("runner executable")?)?,
         "lifecycle" => lifecycle::run(&args.next().context("lifecycle operation")?)?,
+        #[cfg(target_os = "linux")]
+        "filesystem-socket-policy" => {
+            let _local_pair = std::os::unix::net::UnixStream::pair()?;
+            // An invalid socket type cannot create endpoints. Seccomp rejects
+            // the VM family before the kernel validates the type.
+            let mut fds = [-1; 2];
+            let result = unsafe { libc::socketpair(libc::AF_VSOCK, -1, 0, fds.as_mut_ptr()) };
+            let error = std::io::Error::last_os_error();
+            anyhow::ensure!(
+                result == -1 && error.raw_os_error() == Some(libc::EPERM),
+                "expected the VM socket family to be denied: {error}"
+            );
+            println!("local pair allowed; VM family denied");
+        }
         "local-ipc" => {
             use std::fs::File;
             use std::net::Shutdown;
@@ -259,7 +291,40 @@ fn main() -> anyhow::Result<()> {
         "connect" => {
             TcpStream::connect(args.next().context("address")?)?;
         }
-        "proxy-get" => {
+        #[cfg(target_os = "macos")]
+        "proxy-listener-transport" => {
+            use std::net::Ipv4Addr;
+            use std::net::Ipv6Addr;
+            use std::net::SocketAddr;
+            use std::net::TcpListener;
+            use std::net::UdpSocket;
+
+            let endpoint: SocketAddr = std::env::var("HTTP_PROXY")?
+                .trim_start_matches("http://")
+                .parse()?;
+            let other_family = if endpoint.is_ipv4() {
+                SocketAddr::from((Ipv6Addr::LOCALHOST, endpoint.port()))
+            } else {
+                SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port()))
+            };
+            TcpListener::bind((endpoint.ip(), 0)).context("permitted local listener")?;
+            let datagram = UdpSocket::bind((endpoint.ip(), 0))?;
+            for result in [
+                datagram.connect(endpoint),
+                TcpStream::connect_timeout(&other_family, std::time::Duration::from_secs(1))
+                    .map(drop),
+            ] {
+                anyhow::ensure!(
+                    matches!(result, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+                    "proxy network policy must select its TCP listener's address family"
+                );
+            }
+            println!("bound\nproxy TCP endpoint only");
+        }
+        "proxy-get" | "proxy-get-with-binding-denied" => {
+            if operation == "proxy-get-with-binding-denied" {
+                local_binding::check(/*denied*/ true)?;
+            }
             let url = args.next().context("URL")?;
             let address = std::env::var("HTTP_PROXY")?;
             let mut stream = TcpStream::connect(address.trim_start_matches("http://"))

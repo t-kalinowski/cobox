@@ -511,14 +511,9 @@ impl NetworkProxySpec {
     }
 
     fn merge_domain_lists(mut managed: Vec<String>, user_entries: &[String]) -> Vec<String> {
-        for entry in user_entries {
-            if !managed
-                .iter()
-                .any(|managed_entry| managed_entry.eq_ignore_ascii_case(entry))
-            {
-                managed.push(entry.clone());
-            }
-        }
+        // Keep each spelling for the pattern compiler to validate. The config
+        // setter already removes identical entries.
+        managed.extend_from_slice(user_entries);
         managed
     }
 }

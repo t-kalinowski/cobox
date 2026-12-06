@@ -59,7 +59,15 @@ pub(crate) fn run() -> Result<i32> {
         request.lifecycle.cleanup_timeout_ms.is_none(),
         "cleanup_timeout_ms is not configurable on Windows"
     );
-    let (mut filesystem, network) = crate::profiles::resolve(&request)?;
+    let (filesystem, network) = crate::profiles::resolve(&request)?;
+    request
+        .permission_ceiling
+        .validate_unused_proxy(network, &mut request.proxy)?;
+    request.permission_ceiling.validate_resolved_policy(
+        &filesystem,
+        network,
+        request.proxy.as_ref(),
+    )?;
     let workspace = request.workspace.as_ref().unwrap_or(&request.cwd).clone();
     let permissions = PermissionProfile::from_runtime_permissions(&filesystem, network)
         .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&workspace));
@@ -69,10 +77,6 @@ pub(crate) fn run() -> Result<i32> {
     );
     if let Some(proxy) = &request.proxy {
         crate::windows_proxy::validate(proxy)?;
-        ensure!(
-            proxy.allow_local_binding,
-            "MXC cannot enforce allow_local_binding=false: native host-loopback access is bidirectional"
-        );
     }
     ensure!(
         codex_sandboxing::windows_mxc_available(),
@@ -88,6 +92,7 @@ pub(crate) fn run() -> Result<i32> {
             std::env::remove_var(name);
         }
     }
+    let mut filesystem = permissions.file_system_sandbox_policy();
     let mut storage = request
         .lifecycle
         .private_tmp
@@ -117,10 +122,16 @@ pub(crate) fn run() -> Result<i32> {
         })
         .transpose()?;
     crate::windows_target::materialize_tmpdir(&mut filesystem, &request.environment)?;
-    let profile = PermissionProfile::from_runtime_permissions(&filesystem, network)
-        .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&workspace));
-    let job = Arc::new(codex_utils_pty::JobObject::create_without_breakaway()?);
+    let ceiling = request.permission_ceiling.apply_filesystem(
+        &mut filesystem,
+        &request.cwd,
+        &workspace,
+        storage.as_ref().map(tempfile::TempDir::path),
+    )?;
+    let profile = PermissionProfile::from_runtime_permissions(&filesystem, network);
+    let mut job = codex_utils_pty::JobObject::create_without_breakaway()?;
     let mut retained_storage = None;
+    let mut retirement_confirmed = false;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -140,7 +151,10 @@ pub(crate) fn run() -> Result<i32> {
             });
             let target_environment =
                 crate::windows_target::encode(request.command, request.environment)?;
-            let mut prepared = SandboxManager::default().transform(SandboxTransformRequest {
+            let filesystem_ceiling = !ceiling.deny.is_empty() || !ceiling.deny_write.is_empty();
+            let manager = SandboxManager::default()
+                .with_windows_filesystem_ceiling(ceiling.deny, ceiling.deny_write);
+            let mut prepared = manager.transform(SandboxTransformRequest {
                 command: SandboxCommand {
                     program: executable.clone().into_os_string(),
                     args: vec![crate::windows_target::ARG1.to_owned()],
@@ -159,6 +173,13 @@ pub(crate) fn run() -> Result<i32> {
                 use_legacy_landlock: false,
                 windows_sandbox_level: WindowsSandboxLevel::Disabled,
             })?;
+            if filesystem_ceiling {
+                let pins = codex_sandboxing::prepare_windows_mxc_filesystem(
+                    &mut prepared.env,
+                    request.cwd.as_path(),
+                )?;
+                job.retain_filesystem_pins(pins)?;
+            }
             let mut helper_environment = crate::windows_target::helper_environment();
             helper_environment.extend(prepared.env);
             prepared.env = helper_environment;
@@ -169,14 +190,27 @@ pub(crate) fn run() -> Result<i32> {
                 .command
                 .split_first()
                 .context("missing MXC command")?;
+            let job = Arc::new(job);
             let spawned = codex_utils_pty::pipe::spawn_process_in_job(
                 program,
                 args,
                 request.cwd.as_path(),
                 &prepared.env,
-                job,
+                Arc::clone(&job),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                let error = error.context("spawn Windows MXC helper");
+                if filesystem_ceiling || retained_storage.is_some() {
+                    if let Err(retirement) = codex_utils_pty::retire_job(&job) {
+                        return error.context(format!(
+                            "could not confirm Windows Job retirement: {retirement}"
+                        ));
+                    }
+                    retirement_confirmed = true;
+                }
+                error
+            })?;
             // The bridge owns I/O and waits for the backend's confirmed Job retirement.
             let cancellation = async move {
                 parent.exited().await;
@@ -186,13 +220,14 @@ pub(crate) fn run() -> Result<i32> {
                 cancellation,
             )
             .await;
+            retirement_confirmed = result.is_some();
             if let Some(proxy) = proxy {
                 proxy.handle.shutdown().await?;
             }
             Ok::<_, anyhow::Error>(result)
         });
     if let Some(storage) = retained_storage {
-        if matches!(result, Ok(None) | Err(_)) {
+        if !retirement_confirmed {
             eprintln!(
                 "private storage retained after unconfirmed retirement: {}",
                 storage.display()

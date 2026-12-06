@@ -46,6 +46,7 @@ pub(crate) fn apply_permission_profile_to_current_thread(
     permission_profile: &PermissionProfile,
     cwd: &Path,
     apply_landlock_fs: bool,
+    restricted_filesystem: bool,
     managed_network: Option<&ManagedNetworkSandboxContext>,
     proxy_routing_active: bool,
 ) -> Result<()> {
@@ -61,8 +62,7 @@ pub(crate) fn apply_permission_profile_to_current_thread(
         // In WSL2 they also allow Windows process launch through an alias of
         // the interop socket, even when /run/WSL is masked. Keep ordinary
         // network access while denying that host bridge.
-        (!file_system_sandbox_policy.has_full_disk_write_access())
-            .then_some(NetworkSeccompMode::VmSocketRestricted)
+        restricted_filesystem.then_some(NetworkSeccompMode::VmSocketRestricted)
     });
 
     // `PR_SET_NO_NEW_PRIVS` is required for seccomp, but it also prevents
@@ -134,6 +134,26 @@ fn set_no_new_privs() -> Result<()> {
     if result != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    Ok(())
+}
+
+/// Tighten a fully prepared child launch to prohibit explicit local binding.
+/// Apply after native proxy helpers have opened their listening sockets, before
+/// spawning the target. The filter is inherited by all target descendants.
+pub fn deny_local_binding_on_current_thread() -> Result<()> {
+    set_no_new_privs()?;
+    let rules = [
+        libc::SYS_bind,
+        libc::SYS_listen,
+        // Asynchronous networking must not bypass the syscall restrictions.
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+    ]
+    .into_iter()
+    .map(|syscall| (syscall, Vec::new()))
+    .collect();
+    install_syscall_deny_filter_on_current_thread(rules)?;
     Ok(())
 }
 
@@ -281,6 +301,12 @@ fn install_network_seccomp_filter_on_current_thread(
         }
     }
 
+    install_syscall_deny_filter_on_current_thread(rules)
+}
+
+fn install_syscall_deny_filter_on_current_thread(
+    rules: BTreeMap<i64, Vec<SeccompRule>>,
+) -> std::result::Result<(), SandboxErr> {
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Allow,                     // default – allow

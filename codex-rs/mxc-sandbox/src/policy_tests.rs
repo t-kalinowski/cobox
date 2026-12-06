@@ -142,6 +142,150 @@ fn canonical_root(temp: &tempfile::TempDir) -> Result<PathBuf> {
     )
 }
 
+#[cfg(windows)]
+#[test]
+fn native_filesystem_ceiling_checks_ownership_and_redacts_failures() -> Result<()> {
+    const CHILD: &str = "MXC_TEST_MISSING_COMMAND";
+    if std::env::var_os(CHILD).is_some() {
+        crate::run_main();
+    }
+    if !crate::is_available() {
+        anyhow::ensure!(
+            std::env::var("MCP_CONSOLE_SANDBOX_REQUIRE_MXC").as_deref() != Ok("1"),
+            "required native MXC is unavailable"
+        );
+        return Ok(());
+    }
+    let workspace = tempfile::tempdir()?;
+    let cwd = canonical_root(&workspace)?;
+    let ceiling = AbsolutePathBuf::from_absolute_path(cwd.join("fixture"))?;
+    let capped = std::slice::from_ref(&ceiling);
+    let mut writable = FileSystemSandboxPolicy::read_only();
+    writable
+        .entries
+        .push(entry(&cwd, FileSystemAccessMode::Write)?);
+    let read_only = FileSystemSandboxPolicy::read_only();
+    let mut invalid = FileSystemSandboxPolicy::read_only();
+    invalid.entries.push(FileSystemSandboxEntry::new(
+        FileSystemPath::GlobPattern {
+            pattern: cwd.join("fixture-[z-a]").to_string_lossy().into_owned(),
+        },
+        FileSystemAccessMode::Deny,
+    ));
+    for (fs, deny, deny_write, expected) in [
+        (
+            &invalid,
+            capped,
+            &[][..],
+            "Windows MXC could not resolve filesystem policy with filesystem.deny",
+        ),
+        (
+            &invalid,
+            &[][..],
+            capped,
+            "Windows MXC could not resolve filesystem policy with filesystem.deny_write",
+        ),
+        (
+            &read_only,
+            capped,
+            &[][..],
+            "Windows MXC could not spawn the command with filesystem.deny",
+        ),
+        (
+            &read_only,
+            &[][..],
+            capped,
+            "Windows MXC could not spawn the command with filesystem.deny_write",
+        ),
+        (
+            &writable,
+            &[][..],
+            capped,
+            "Windows MXC requires a supervising Job to hold filesystem permission ceiling pins",
+        ),
+    ] {
+        let mut env = HashMap::new();
+        create_command_args(CreateMxcCommandArgsParams {
+            command: vec![
+                cwd.join("missing-command.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            permission_profile: &PermissionProfile::from_runtime_permissions(
+                fs,
+                NetworkSandboxPolicy::Restricted,
+            ),
+            deny,
+            deny_write,
+            sandbox_policy_cwd: &cwd,
+            managed_network: None,
+            env: &mut env,
+        })?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "tests::native_filesystem_ceiling_checks_ownership_and_redacts_failures",
+                "--nocapture",
+            ])
+            .envs(env)
+            .env(CHILD, "1")
+            .current_dir(&cwd)
+            .output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8(output.stderr)?.trim(),
+            format!("MXC launcher: {expected}")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn supervisor_prepares_full_denials_supplied_separately_from_the_profile() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = canonical_root(&workspace)?;
+    let protected = AbsolutePathBuf::from_absolute_path(root.join("protected"))?;
+    let nested = protected.join("nested");
+    let sibling = root.join("sibling");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::create_dir(&sibling)?;
+    let profile = FileSystemSandboxPolicy::restricted(vec![
+        entry(&protected, FileSystemAccessMode::Read)?,
+        entry(&nested, FileSystemAccessMode::Write)?,
+        entry(&sibling, FileSystemAccessMode::Write)?,
+    ]);
+    let mut env = HashMap::new();
+    create_command_args(CreateMxcCommandArgsParams {
+        command: vec!["cmd.exe".into()],
+        permission_profile: &PermissionProfile::from_runtime_permissions(
+            &profile,
+            NetworkSandboxPolicy::Restricted,
+        ),
+        deny: std::slice::from_ref(&protected),
+        deny_write: &[],
+        sandbox_policy_cwd: &root,
+        managed_network: None,
+        env: &mut env,
+    })?;
+    let _pins = crate::prepare_supervised_filesystem(&mut env, &root)?;
+    let payload = codex_windows_sandbox::environment_transport::decode_and_scrub(&mut env)?;
+    let request: serde_json::Value = serde_json::from_str(&payload)?;
+    let paths = &request["supervised_filesystem"];
+    let includes = |field: &str, path: &Path| {
+        paths[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|grant| grant.as_str().map(Path::new) == Some(path))
+    };
+    assert!(includes("denied_paths", &protected));
+    assert!(!includes("readonly_paths", &protected));
+    assert!(!includes("readwrite_paths", &nested));
+    assert!(includes("readwrite_paths", &sibling));
+    Ok(())
+}
+
 fn entry(path: &Path, access: FileSystemAccessMode) -> Result<FileSystemSandboxEntry> {
     Ok(FileSystemSandboxEntry::new(
         AbsolutePathBuf::from_absolute_path(path)?.into(),
@@ -151,7 +295,10 @@ fn entry(path: &Path, access: FileSystemAccessMode) -> Result<FileSystemSandboxE
 
 fn command(permissions: &PermissionProfile, cwd: &Path) -> MxcCommand {
     MxcCommand {
+        supervised_filesystem: None,
         permissions: permissions.clone(),
+        deny: Vec::new(),
+        deny_write: Vec::new(),
         sandbox_policy_cwd: cwd.to_owned(),
         managed_network: None,
         command: vec!["program.exe".to_owned(), "--arg".to_owned()],
@@ -178,6 +325,8 @@ fn wrapper_preserves_exact_argv_and_separate_command_cwd() -> Result<()> {
     let wrapped = create_command_args(CreateMxcCommandArgsParams {
         command: argv.clone(),
         permission_profile: &profile,
+        deny: &[],
+        deny_write: &[],
         sandbox_policy_cwd: root.path(),
         managed_network: None,
         env: &mut env,
@@ -458,6 +607,8 @@ fn managed_network_allows_authorized_loopback_without_lan_or_dns_access() -> Res
     create_command_args(CreateMxcCommandArgsParams {
         command: vec!["program.exe".to_owned()],
         permission_profile: &profile,
+        deny: &[],
+        deny_write: &[],
         sandbox_policy_cwd: root.path(),
         managed_network: Some(&proxy),
         env: &mut env,
@@ -515,6 +666,8 @@ fn invalid_managed_network_is_rejected_at_both_boundaries() -> Result<()> {
             create_command_args(CreateMxcCommandArgsParams {
                 command: Vec::new(),
                 permission_profile: &profile,
+                deny: &[],
+                deny_write: &[],
                 sandbox_policy_cwd: cwd,
                 managed_network: Some(&proxy),
                 env: &mut env,

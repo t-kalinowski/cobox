@@ -11,6 +11,22 @@ the proxy preserves its existing ephemeral loopback fallback.
 
 It enforces an allow/deny policy and a "limited" mode intended for read-only network access.
 
+## Executor-local domain filter
+
+A host enforcing a sandbox permission ceiling can build a fixed proxy with
+`NetworkProxyState::from_remote_launch_config_with_domain_filter`. Compile the
+second allowlist and denylist with `NetworkProxyDomainFilter::compile`. The
+proxy checks each destination against the filter before applying its ordinary
+policy. Both allowlists must match and either denylist can block a destination.
+An omitted filter allowlist adds no restriction. An empty allowlist blocks every
+destination.
+
+The host supplies the resolved proxy configuration with upstream proxy routing
+disabled and no host Unix-socket grants. It also enforces native routing and any
+local-binding restrictions on the workload. A proxy carrying a domain filter
+rejects remote export and configuration replacement because those operations
+cannot carry its launch configuration intact.
+
 ## Quickstart
 
 ### 1) Configure

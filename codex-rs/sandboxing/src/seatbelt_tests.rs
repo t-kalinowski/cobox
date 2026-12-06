@@ -46,6 +46,31 @@ use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+#[test]
+fn filesystem_ceiling_finalizes_descriptor_protection_after_application_rules() {
+    let mut profile = super::create_seatbelt_profile(CreateSeatbeltCommandArgsParams {
+        command: Vec::new(),
+        file_system_sandbox_policy: &FileSystemSandboxPolicy::unrestricted(),
+        network_sandbox_policy: NetworkSandboxPolicy::Restricted,
+        sandbox_policy_cwd: Path::new("/"),
+        enforce_managed_network: false,
+        network: None,
+        managed_network: None,
+        environment_id: None,
+        extra_allow_unix_sockets: &[],
+    })
+    .unwrap();
+    let restriction = "(deny system-fcntl (fcntl-command 80 110))";
+    assert!(!profile.policy.contains(restriction));
+    profile.policy.push_str("\n(allow file-write*)");
+    profile.restrict_descriptor_writes();
+    assert!(
+        profile
+            .policy
+            .ends_with(&format!("(allow file-write*)\n{restriction}"))
+    );
+}
+
 fn assert_seatbelt_denied(stderr: &[u8], path: &Path) {
     let stderr = String::from_utf8_lossy(stderr);
     let expected = format!("bash: {}: Operation not permitted\n", path.display());

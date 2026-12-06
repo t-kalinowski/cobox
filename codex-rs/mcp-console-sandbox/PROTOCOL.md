@@ -45,6 +45,149 @@ Neither caller transport accepts later control messages or emits acknowledgments
 
 ## Complete JSON reference
 
+### Sandbox permission ceiling
+
+Both transports accept an optional `permission_ceiling` object. Console reads the launcher's
+permission ceiling, selects the ordinary network and proxy settings, and sends
+the native restrictions that still need enforcement. This fragment shows the
+runner's wire representation. Omitting `permission_ceiling` or supplying `{}` uses the
+ordinary sandbox policy.
+
+```jsonc
+{
+  "permission_ceiling": {
+    "filesystem": {
+      "deny": ["/home/user/.ssh"],
+      "deny_write": ["/home/user/client-data"]
+    },
+    "network": {
+      "domains": {"allow_only": ["*.posit.co"], "deny": ["pastebin.com"]},
+      "deny_local_binding": true
+    }
+  }
+}
+```
+
+Filesystem entries must be absolute native literal paths. Relative paths, `~`, `..`
+components, wildcard syntax, and unknown fields are rejected. Console owns path expansion.
+The runner resolves existing aliases, including symlinks with missing path tails,
+and applies both lists after profiles and private-storage grants. A path in `deny`
+blocks reads and writes throughout its subtree. A path in `deny_write` blocks
+writes throughout its subtree and preserves ordinary read permissions. Narrower
+writable grants also respect that ceiling. Broad grants remain usable outside
+the listed trees. An unrestricted filesystem with a full deny becomes a
+root-write policy with denied holes.
+Logical and resolved denied names are retained, and denies are projected through
+retained grant aliases so a later bind cannot reopen a masked physical subtree.
+An ordinary deny keeps its logical name and its resolved target wherever the
+ceiling leaves either one uncovered. Linux still rejects a deny that crosses a
+writable symlink. A covered read-only rule retains its native write restrictions,
+including the referenced directory of a read-only Git pointer. If the read-only
+rule names an alias under a denied directory but the alias resolves outside it,
+the runner rejects the policy before launch because masking the alias would
+also mask the independent target.
+When a directory mask already covers a deny, Linux omits the redundant mount,
+including when a stable alias names the same masked subtree. If a narrower writable grant reopens
+the subtree, Linux installs the ceiling mask after that grant. Nested read-only
+grants retain the native setup behavior described below.
+A required private-storage tree overlapping either list is a setup error.
+
+On macOS, Seatbelt applies both lists after application extensions and protects
+the path components that name each restricted subtree. Both lists also apply the
+process-wide Seatbelt restriction on compression and extent transfer through file descriptors.
+Unix resolves each link
+in either list, including links with missing targets. A link target can start with `..`. The runner
+rejects a parent component after a named component within the same link target.
+Every resolved spelling must be UTF-8 for the native mount or Seatbelt parameters.
+Path resolution errors identify the field and list index without printing the path.
+On Linux, both lists retain existing writable directory ancestors through launch.
+For a full denial under a writable bind, Linux masks the first missing
+component with an unreadable placeholder. Ordinary and capped launches share
+a temporary file by device and inode. Launchers with the same effective
+user and host mount namespace use one registry under the system `/tmp`, even
+with different `TMPDIR` settings or PID namespaces. Each launch holds its own
+file lock. The last owner claims the entry in a protected per-user directory
+and verifies its identity before deleting it. The runner uses `/var/tmp` for
+cleanup when it provides a different, writable system filesystem. A writable
+grant exposing either staging location must allow its per-user name to be
+mounted read-only. If neither location can accept an atomic move, the runner
+leaves the placeholder in place and writes a warning to stderr. If it cannot return a changed entry to its original
+name without replacing another entry, the warning identifies the retained
+entry in the protected directory. The registry must be owned by the effective
+user and must not permit other users to write. The launcher creates it when
+recording ownership or protecting it against a writable bind.
+
+A scoped filesystem with either ceiling finishes its private root read-only. Its writable bind mounts retain
+their ordinary permissions. A missing name on a live read-only host bind, a missing device name without a supporting mount, and a dangling link
+selected for masking are setup errors.
+Neither list can cover `/proc`, any path beneath it, or the filesystem root.
+Paths overlapping `/dev` cannot carry a write ceiling. A full deny beneath a
+direct child of `/dev` requires an ordinary writable mount of `/dev` or that
+child. Linux also rejects write ceilings that cross writable symbolic links or
+use the WSLg distro alias. A read-only parent can contain a stable link to a
+different mounted directory. On WSL, a ceiling that includes the interop
+directory or a descendant also covers the empty private mount that hides it.
+On Windows, MXC holds existing writable ancestor directories in place for both
+lists until the workload retires. This also prevents other processes from
+renaming them. A pinned directory without a pinned child holds a temporary
+guard file until retirement. This keeps the directory nonempty so it cannot
+become a reparse point. If a writable ancestor needs to be pinned, its drive must refer
+directly to a local disk volume. UNC shares and mapped network drives cannot
+provide this pin. A full deny through a junction holds the junction in place and
+requires a deny that covers its direct target. MXC rejects write ceilings that
+cross a reparse point. Either list rejects a missing writable intermediate
+directory. A missing leaf in an existing writable directory stays denied for
+that launch. The next launch resolves the path again.
+
+When a domain filter is present, each requested hostname must satisfy both
+the ordinary proxy policy and the filter. Within the filter, an omitted or null
+`allow_only` adds no restriction, an empty list blocks every destination, and a matching
+`deny` always wins. The proxy uses its ordinary hostname pattern syntax for
+both lists.
+The policy matcher compares IPv6 literals by address. In an IPv6 wildcard pattern,
+leading zeros in literal hextets are optional. The matcher checks both the
+compressed address and its eight unpadded hextets. For a scoped pattern it
+also compares the interface identifier, including its case. An unscoped rule
+matches that address on any interface. The pattern parser accepts `%25` as the
+zone delimiter inside brackets. HTTP and CONNECT transport do not support
+destination addresses with a zone identifier.
+
+On Linux and macOS, send a managed proxy when filtering an enabled network.
+Disable upstream proxy routing and host Unix-socket grants on that proxy.
+For a restricted network without a proxy, the runner validates the patterns
+and leaves the network closed.
+
+`deny_local_binding` defaults to false. On Linux and macOS, setting it to true
+preserves ordinary outbound networking, including access through a managed proxy
+to private destinations allowed by its `allowLocalBinding` and domain rules.
+Linux denies `bind` and `listen` for the target after helper setup,
+including implicit binding through `listen`. The native filter also restricts
+`io_uring`. On macOS, the final Seatbelt rules prohibit binding and accepting
+connections after any application extension. When a domain filter is present,
+the target can connect only to the actual proxy listeners, even when ordinary
+policy permits local binding.
+
+Windows requires a restricted network to enforce any domain filter. For an
+empty `domains.allow_only` list the caller may include its original proxy for native
+configuration validation. The runner starts no proxy and MXC closes public,
+private and host-loopback connections. Other domain filters require the proxy
+to be absent. MXC cannot prohibit local socket binding, so Windows rejects
+`deny_local_binding: true` before launch.
+
+The runner rejects active restrictions with `external-sandbox` enforcement.
+Filesystem denies also require the caller to omit readable `:minimal` grants,
+whose defaults are generated later.
+
+On macOS, final literal read/write denies and ancestor unlink protection follow
+all permitted filesystem extensions and private-storage additions. Native
+Linux/macOS/Windows alias and missing-path behavior otherwise remains as described
+below. The ceiling applies to filesystem access by the sandboxed process.
+
+The runner clamps overlapping permissions. It does not reject a launch merely
+because an ordinary grant exceeds the ceiling. Invalid input, unsupported enforcement,
+or native setup failures remain prelaunch errors. They retain the existing stderr
+and exit-status protocol; no reserved exit code or automatic policy retry is added.
+
 This section documents the production types in [bootstrap.rs](src/bootstrap.rs), [config.rs](src/config.rs), and their conversion in [profiles.rs](src/profiles.rs) and [codex.rs](src/codex.rs). Filesystem objects expose upstream `RawFileSystemSandboxPolicy`, `RawFileSystemSandboxEntry`, `RawFileSystemPath`, and `FileSystemSpecialPath`; network exposes `NetworkSandboxPolicy` from [permissions.rs](../protocol/src/permissions.rs). The runner converts filesystem input to `FileSystemSandboxPolicy` and then the canonical `PermissionProfile`. Proxy input is exactly upstream [`RemoteNetworkProxyConfig`](../network-proxy/src/remote_config.rs), with the permission maps from [network-proxy/config.rs](../network-proxy/src/config.rs). Transport, lifecycle, `linux_backend`, and the Seatbelt extension are runner-owned fields.
 
 The environment transport executes on Linux, macOS, and Windows; the descriptor transport is Unix-only. Other platforms return an unsupported-platform error. JSON field names and enum strings are case-sensitive. JSON integers must fit the stated Rust integer type; floating-point spellings such as `2.0` are not integers here. Required fields reject both omission and `null`. Optional defaults apply only as stated below: a type's Rust `Default` implementation does not make a JSON field optional.
@@ -63,6 +206,7 @@ The environment transport executes on Linux, macOS, and Windows; the descriptor 
 | `environment`                      | Object mapping strings to strings | Descriptor: required complete target environment. Environment mode: optional overrides, default `{}`. Neither accepts `null` | Names must be nonempty, NUL-free, and contain no `=`; values must be NUL-free. Both are UTF-8. Descriptor mode does not inherit ordinary launch variables. Environment mode merges overrides after optional inheritance. Private-storage exports and managed-proxy variables take precedence; transport variables are removed last.                  |
 | `inherit_environment`              | Boolean                           | Environment mode only, default `true`; no `null`; rejected in descriptor mode                                                | `false` starts the target environment empty before applying `environment`. Does not change the trusted environment used to launch the runner or its helpers.                                                                                                                                                                                         |
 | `proxy`                            | Object below                      | Optional; omission or `null` means no proxy                                                                                  | A supplied object must include all seven required fields below. Unix requires `enabled: true`; Windows treats `enabled: false` as no proxy. An enabled managed proxy takes precedence over ordinary direct network access.                                                                                                                           |
+| `permission_ceiling`               | Object above                      | Optional, default `{}`; `null` rejected                                                                                      | Native enforcement inputs for the sandbox permission ceiling. Unknown nested fields are rejected. |
 | `lifecycle`                        | Object below                      | Optional, default `{}`; `null` rejected                                                                                      | Supervision, signals, caller-death observation, private storage and retirement deadline.                                                                                                                                                                                                                                                             |
 | `linux_backend`                    | String                            | Optional; omitted or `null` uses upstream's ordinary bubblewrap path when native execution is selected                       | Linux only. `"bubblewrap"` explicitly selects that same path. No aliases. Any non-null value is rejected on macOS and Windows.                                                                                                                                                                                                                       |
 | `macos_seatbelt_profile_extension` | String                            | Optional; omitted or `null` adds no SBPL                                                                                     | macOS only, and requires native enforcement. Appended trusted Seatbelt rules may grant permissions as well as deny them, including changing filesystem/network restrictions. Empty string is accepted. Invalid SBPL or embedded NUL fails before target execution. Non-null values are rejected on Linux and for external execution without a proxy. |
@@ -195,13 +339,15 @@ On Unix, the parent-observation, signal, and deadline behavior is as described a
 | `lifecycle.sigterm`            | Parsed, but does not change native Windows console-interrupt handling. Console interrupts request native retirement.                                                                                                                                                                                                                                    |
 | `lifecycle.cleanup_timeout_ms` | Omission/null uses the native Job's fixed five-second retirement deadline. Any explicit value is rejected. Private-storage removal has a separate five-second retry limit for sharing violations and retained image mappings; native permission denials fail immediately.                                                                               |
 
+When a Windows Job has filesystem ceiling pins, a missed retirement deadline produces an immediate diagnostic. The supervisor retains the pins until zero active members are confirmed, then exits with failure.
+
 Ordinary execution, signal forwarding, configured shutdown and caller death retain the existing managed lifecycle. Private data is removed after retirement, including after a nonzero target exit. Detected retirement/deletion failures produce nonzero status and diagnostics; incomplete retirement retains private storage. With unrestricted filesystem access, a workload can alter shared writable files and interfere with helpers, the supervisor, or other same-user processes indirectly. Depending on OS/procfs/process protections it may reach additional authority. This can undermine network isolation or other restrictions through an unsandboxed process; residual files are not the only possible consequence. Native network enforcement remains installed for managed execution, but unrestricted files are not an adversarial isolation guarantee.
 
 Crashes, SIGKILL, abrupt caller loss during startup, and malicious interference can leave processes or temporary files. Fresh procfs is not required to select unrestricted access, and inherited procfs can expose host process metadata and paths. Stronger supervisor/control protections tested with restricted filesystem policies do not transfer to unrestricted or externally enforced policies. The [lifecycle document](LIFECYCLE.md) details ordinary ordering and OS limits; [Linux compatibility](LINUX_COMPATIBILITY.md) describes procfs review and backend prerequisites.
 
 ### Unknown and duplicate fields
 
-Top-level objects, `workspace_options`, `lifecycle`, and `private_tmp` reject unknown fields and duplicate recognized fields. Upstream filesystem policy/entry structs, path/special tagged objects, and `proxy` accept and ignore unknown fields. They reject duplicate recognized struct fields and duplicate discriminators; fields belonging to other union variants are unknown for the selected variant. There is no catch-all for unrecognized enum values except the explicit special-path `unknown` representation above.
+Top-level objects, `workspace_options`, `lifecycle`, `private_tmp`, and every `permission_ceiling` object reject unknown fields and duplicate recognized fields. Upstream filesystem policy/entry structs, path/special tagged objects, and `proxy` accept and ignore unknown fields. They reject duplicate recognized struct fields and duplicate discriminators; fields belonging to other union variants are unknown for the selected variant. There is no catch-all for unrecognized enum values except the explicit special-path `unknown` representation above.
 
 The `environment`, `domains`, and `unixSockets` maps accept arbitrary string keys subject to their value/path validation. Repeated identical JSON map keys keep the last value, including in domain maps; this is separate from deny-over-allow precedence between distinct matching patterns. Do not use duplicate keys to combine permissions. Different spellings that normalize to the same host can both contribute patterns, with a matching deny taking precedence.
 
@@ -306,7 +452,7 @@ Native platform or target initialization may add environment values: some macOS 
 | `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `YARN_HTTP_PROXY`, `YARN_HTTPS_PROXY`, `npm_config_http_proxy`, `npm_config_https_proxy`, `npm_config_proxy`, `NPM_CONFIG_HTTP_PROXY`, `NPM_CONFIG_HTTPS_PROXY`, `NPM_CONFIG_PROXY` | Managed HTTP endpoint.                                                                                                           |
 | `BUNDLE_HTTP_PROXY`, `BUNDLE_HTTPS_PROXY`, `PIP_PROXY`, `DOCKER_HTTP_PROXY`, `DOCKER_HTTPS_PROXY`, `WS_PROXY`, `WSS_PROXY`, `ws_proxy`, `wss_proxy`                                                                                           | Managed HTTP endpoint.                                                                                                           |
 | `ALL_PROXY`, `all_proxy`, `FTP_PROXY`, `ftp_proxy`                                                                                                                                                                                            | Managed `socks5h` endpoint when SOCKS is enabled; otherwise HTTP.                                                                |
-| `NO_PROXY`, `no_proxy`, `npm_config_noproxy`, `NPM_CONFIG_NOPROXY`, `YARN_NO_PROXY`, `BUNDLE_NO_PROXY`                                                                                                                                        | Empty when local binding is disabled; otherwise `localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`.               |
+| `NO_PROXY`, `no_proxy`, `npm_config_noproxy`, `NPM_CONFIG_NOPROXY`, `BUNDLE_NO_PROXY`                                                                                                                                        | Empty with a domain filter or disabled local binding. Otherwise `localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`.               |
 | `CODEX_NETWORK_PROXY_ACTIVE`, `CODEX_NETWORK_ALLOW_LOCAL_BINDING`                                                                                                                                                                             | `1` for proxy active; `1` or `0` for the supplied local-binding policy.                                                          |
 | `ELECTRON_GET_USE_PROXY`, `NODE_USE_ENV_PROXY`                                                                                                                                                                                                | `true` and `1`, respectively.                                                                                                    |
 | `GIT_SSH_COMMAND` on macOS with SOCKS enabled                                                                                                                                                                                                 | `CODEX_PROXY_GIT_SSH_COMMAND=1 ssh -o ProxyCommand='nc -X 5 -x <SOCKS address> %h %p'`. An existing custom command is preserved. |

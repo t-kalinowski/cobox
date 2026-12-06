@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use anyhow::ensure;
 use appcontainer_common::base_container_runner::BaseContainerRunner;
 use learning_mode_windows::SecurityEnvironmentApi;
@@ -16,7 +17,7 @@ use wxc_common::sandbox_process::StdioMode;
 #[link(name = "advapi32")]
 unsafe extern "system" {}
 
-pub(super) fn launch(request: &ExecutionRequest) -> Result<i32> {
+pub(super) fn launch(request: &ExecutionRequest, ceiling: Option<&'static str>) -> Result<i32> {
     ensure!(
         !request
             .policy
@@ -34,10 +35,20 @@ pub(super) fn launch(request: &ExecutionRequest) -> Result<i32> {
         );
     }
     let mut logger = Logger::new(Mode::Buffer);
-    let mut child = BaseContainerRunner::new()
-        .spawn(request, &mut logger, StdioMode::Inherit)
-        .map_err(|error| anyhow::anyhow!("{}", error.error_message))?;
-    // Do not publish the SDK diagnostic buffer: it may contain command or
-    // environment data. This wrapper emits only the resulting launch error.
-    child.wait().context("waiting for the MXC command")
+    // The SDK diagnostic buffer may contain command or environment data.
+    // Spawn and teardown errors can also contain private policy paths.
+    let mut child = match BaseContainerRunner::new().spawn(request, &mut logger, StdioMode::Inherit)
+    {
+        Ok(child) => child,
+        Err(error) => match ceiling {
+            Some(field) => bail!("Windows MXC could not spawn the command with {field}"),
+            None => bail!("{}", error.error_message),
+        },
+    };
+    match child.wait() {
+        Err(_) if let Some(field) = ceiling => {
+            bail!("waiting for the MXC command with {field} failed")
+        }
+        result => result.context("waiting for the MXC command"),
+    }
 }

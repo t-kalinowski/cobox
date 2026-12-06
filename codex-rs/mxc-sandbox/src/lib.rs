@@ -18,6 +18,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use codex_network_proxy::ManagedNetworkSandboxContext;
 use codex_protocol::models::PermissionProfile;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_windows_sandbox::environment_transport;
 use serde::Deserialize;
 use serde::Serialize;
@@ -41,8 +42,24 @@ fn validate_managed_network(network: &ManagedNetworkSandboxContext) -> Result<()
     Ok(())
 }
 
+/// Filesystem lists resolved by the supervising runner before spawning its helper.
+/// The public launcher always constructs an unprepared command. Only the runner
+/// that owns the identity pins may supply these lists to its private relay.
+#[derive(Clone, Serialize, Deserialize)]
+struct SupervisedFilesystem {
+    readwrite_paths: Vec<String>,
+    readonly_paths: Vec<String>,
+    denied_paths: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct MxcCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supervised_filesystem: Option<SupervisedFilesystem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deny: Vec<AbsolutePathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deny_write: Vec<AbsolutePathBuf>,
     permissions: PermissionProfile,
     sandbox_policy_cwd: PathBuf,
     managed_network: Option<ManagedNetworkSandboxContext>,
@@ -51,11 +68,28 @@ struct MxcCommand {
     default_child_env: bool,
 }
 
+#[cfg(any(windows, test))]
+impl MxcCommand {
+    fn ceiling_field(&self) -> Option<&'static str> {
+        match (self.deny.is_empty(), self.deny_write.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some("filesystem.deny"),
+            (true, false) => Some("filesystem.deny_write"),
+            (false, false) => Some("the filesystem permission ceiling"),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows::prepare_supervised_filesystem;
+
 /// Inputs used to build an MXC helper invocation.
 #[derive(Debug)]
 pub struct CreateMxcCommandArgsParams<'a> {
     pub command: Vec<String>,
     pub permission_profile: &'a PermissionProfile,
+    pub deny: &'a [AbsolutePathBuf],
+    pub deny_write: &'a [AbsolutePathBuf],
     pub sandbox_policy_cwd: &'a Path,
     pub managed_network: Option<&'a ManagedNetworkSandboxContext>,
     pub env: &'a mut HashMap<String, String>,
@@ -67,6 +101,8 @@ pub fn create_command_args(args: CreateMxcCommandArgsParams<'_>) -> Result<Vec<S
     let CreateMxcCommandArgsParams {
         command,
         permission_profile,
+        deny,
+        deny_write,
         sandbox_policy_cwd,
         managed_network,
         env,
@@ -79,7 +115,10 @@ pub fn create_command_args(args: CreateMxcCommandArgsParams<'_>) -> Result<Vec<S
     }
     transport::encode(
         &MxcCommand {
+            supervised_filesystem: None,
             permissions: permission_profile.clone(),
+            deny: deny.to_vec(),
+            deny_write: deny_write.to_vec(),
             sandbox_policy_cwd: sandbox_policy_cwd.to_owned(),
             managed_network: managed_network.cloned(),
             command,

@@ -1,9 +1,12 @@
+use crate::NetworkProxyDomainFilter;
 use crate::config::NetworkDomainPermission;
 use crate::config::NetworkMode;
 use crate::config::NetworkProxyConfig;
+use crate::config::NetworkUnixSocketPermission;
 use crate::config::ValidatedUnixSocketPath;
 use crate::credential_broker::CredentialBroker;
 use crate::domain_matcher::DomainPatternSet;
+use crate::domain_matcher::normalize_pattern;
 use crate::mitm::MitmState;
 use crate::mitm_hook::HookEvaluation;
 use crate::mitm_hook::MitmHooksByHost;
@@ -266,6 +269,7 @@ impl LocalBindingPolicy {
 
 pub struct NetworkProxyState {
     state: Arc<RwLock<ConfigState>>,
+    domain_filter: Option<Arc<NetworkProxyDomainFilter>>,
     #[cfg(windows)]
     pub(crate) windows_client_job: Option<Arc<std::os::windows::io::OwnedHandle>>,
     /// Belongs to this proxy; config retains omission for launches on other executors.
@@ -308,6 +312,7 @@ impl Clone for NetworkProxyState {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            domain_filter: self.domain_filter.clone(),
             #[cfg(windows)]
             windows_client_job: self.windows_client_job.clone(),
             local_binding_policy: self.local_binding_policy,
@@ -372,6 +377,36 @@ impl NetworkProxyState {
         })
     }
 
+    /// Starts from the ordinary fixed launch configuration and checks each
+    /// proxied destination against the additional filter before connecting.
+    pub fn from_remote_launch_config_with_domain_filter(
+        launch: crate::RemoteNetworkProxyLaunchConfig,
+        executor_os: crate::Platform,
+        filter: Option<NetworkProxyDomainFilter>,
+    ) -> Result<Self> {
+        if filter.is_some() {
+            anyhow::ensure!(
+                !launch.proxy.allow_upstream_proxy,
+                "a domain-filtered sandbox permission ceiling cannot use upstream proxy routing"
+            );
+            anyhow::ensure!(
+                !launch.proxy.dangerously_allow_all_unix_sockets
+                    && launch
+                        .proxy
+                        .unix_sockets
+                        .as_ref()
+                        .is_none_or(|sockets| !sockets
+                            .entries
+                            .values()
+                            .any(|permission| *permission == NetworkUnixSocketPermission::Allow)),
+                "a domain-filtered sandbox permission ceiling cannot use host Unix sockets"
+            );
+        }
+        let mut state = Self::from_remote_launch_config(launch, executor_os)?;
+        state.domain_filter = filter.map(Arc::new);
+        Ok(state)
+    }
+
     pub fn with_reloader(state: ConfigState, reloader: Arc<dyn ConfigReloader>) -> Self {
         Self::with_reloader_and_audit_metadata(
             state,
@@ -422,6 +457,7 @@ impl NetworkProxyState {
         Self {
             credential_broker,
             state: Arc::new(RwLock::new(state)),
+            domain_filter: None,
             #[cfg(windows)]
             windows_client_job: None,
             local_binding_policy,
@@ -670,6 +706,10 @@ impl NetworkProxyState {
         ))
     }
 
+    pub(crate) fn has_domain_filter(&self) -> bool {
+        self.domain_filter.is_some()
+    }
+
     pub async fn enabled(&self) -> Result<bool> {
         self.reload_if_needed().await?;
         let guard = self.state.read().await;
@@ -701,6 +741,10 @@ impl NetworkProxyState {
     }
 
     pub async fn replace_config_state(&self, mut new_state: ConfigState) -> Result<()> {
+        anyhow::ensure!(
+            !self.has_domain_filter(),
+            "cannot replace the fixed configuration of a domain-filtered proxy"
+        );
         self.reload_if_needed().await?;
         let mut guard = self.state.write().await;
         self.credential_broker
@@ -777,6 +821,17 @@ impl NetworkProxyState {
         let allowed_domains = allowed_domains.unwrap_or_default();
 
         let host_str = host.as_str();
+
+        // Check the executor’s domain filter before DNS or approval callbacks.
+        if let Some(filter) = &self.domain_filter
+            && (domains_match_host_or_unscoped(&filter.denied_domains, host_str)
+                || filter
+                    .allowed_domains
+                    .as_ref()
+                    .is_some_and(|allowed| !domains_match_host_or_unscoped(allowed, host_str)))
+        {
+            return Ok(HostBlockDecision::Blocked(HostBlockReason::Denied));
+        }
 
         // Decision order matters:
         //  1) explicit deny always wins
@@ -1246,12 +1301,9 @@ fn log_policy_changes(previous: &NetworkProxyConfig, next: &NetworkProxyConfig) 
 fn log_domain_list_changes(list_name: &str, previous: &[String], next: &[String]) {
     let previous_set: HashSet<String> = previous
         .iter()
-        .map(|entry| entry.to_ascii_lowercase())
+        .map(|entry| normalize_pattern(entry))
         .collect();
-    let next_set: HashSet<String> = next
-        .iter()
-        .map(|entry| entry.to_ascii_lowercase())
-        .collect();
+    let next_set: HashSet<String> = next.iter().map(|entry| normalize_pattern(entry)).collect();
 
     let added = next_set
         .difference(&previous_set)
@@ -1264,7 +1316,7 @@ fn log_domain_list_changes(list_name: &str, previous: &[String], next: &[String]
 
     let mut seen_next = HashSet::new();
     for entry in next {
-        let key = entry.to_ascii_lowercase();
+        let key = normalize_pattern(entry);
         if seen_next.insert(key.clone()) && added.contains(&key) {
             info!("config entry added to {list_name}: {entry}");
         }
@@ -1272,7 +1324,7 @@ fn log_domain_list_changes(list_name: &str, previous: &[String], next: &[String]
 
     let mut seen_previous = HashSet::new();
     for entry in previous {
-        let key = entry.to_ascii_lowercase();
+        let key = normalize_pattern(entry);
         if seen_previous.insert(key.clone()) && removed.contains(&key) {
             info!("config entry removed from {list_name}: {entry}");
         }
@@ -2452,3 +2504,7 @@ mod tests {
 #[cfg(test)]
 #[path = "host_policy_tests.rs"]
 mod host_policy_tests;
+
+#[cfg(test)]
+#[path = "domain_filter_tests.rs"]
+mod domain_filter_tests;

@@ -4,6 +4,12 @@ The patch extracts a standalone sandbox from `rust-v0.163.0`, commit `83086188ae
 
 Upstream supplies filesystem/network enforcement, managed proxy routing, Seatbelt, seccomp, and bubblewrap. The runner adds the [configuration boundary](PROTOCOL.md), target-environment isolation, trusted Seatbelt extensions, and [supervised lifetime](LIFECYCLE.md). Application policy belongs to MCP Console. Write entries cover complete subtrees; metadata exclusions must be explicit policy entries. The patch has no `codex-core` dependency or changes to protocol policy types, native policy files, or vendored bubblewrap.
 
+Console reads the launcher's sandbox permission ceiling and resolves the ordinary network and proxy settings for each launch. It sends the native enforcement inputs in the runner's optional `permission_ceiling` field. The runner accepts the same field on both bootstrap transports.
+
+The runner applies final filesystem denies after it has resolved the native profile and allocated private storage. On Linux it installs the target's local-binding restriction after proxy setup. On macOS it appends the final Seatbelt rules after application extensions and uses the proxy's bound HTTP and SOCKS addresses for outbound traffic. The proxy checks each destination against the supplied domain filter and its ordinary policy. The supported combinations and validation errors are described in [the wire protocol](PROTOCOL.md#sandbox-permission-ceiling).
+
+Run the native contracts on Linux, macOS and an MXC-capable Windows host before publishing an updated consumer pin.
+
 ## Native integration
 
 Paths below are relative to `codex-rs/`. Review the changed APIs and ordinary upstream callers together.

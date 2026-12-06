@@ -128,6 +128,31 @@ network_rule(host = "prompt-only.example.com", protocol = "https", decision = "p
 }
 
 #[test]
+fn persisted_scoped_ipv6_rules_preserve_interface_names() -> Result<()> {
+    let directory = tempdir()?;
+    let file = directory.path().join("network.rules");
+    for (host, decision) in [
+        ("[FE80:0:0:0:0:0:0:1%25LabA]:443", Decision::Allow),
+        ("fe80::1%laba", Decision::Forbidden),
+        ("fe80::2%250", Decision::Allow),
+    ] {
+        codex_execpolicy::blocking_append_network_rule(
+            &file,
+            host,
+            NetworkRuleProtocol::Https,
+            decision,
+            None,
+        )?;
+    }
+    let mut parser = PolicyParser::new();
+    parser.parse("network.rules", &fs::read_to_string(file)?)?;
+    let (allowed, denied) = parser.build().compiled_network_domains();
+    assert_eq!(allowed, vec!["fe80::1%LabA", "fe80::2%250"]);
+    assert_eq!(denied, vec!["fe80::1%laba"]);
+    Ok(())
+}
+
+#[test]
 fn network_rule_rejects_wildcard_hosts() {
     let mut parser = PolicyParser::new();
     let err = parser

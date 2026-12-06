@@ -120,11 +120,11 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 pub(crate) fn compile_allowlist(patterns: &[String]) -> Result<DomainPatternSet> {
-    DomainPatternSet::new(patterns, GlobalWildcard::Allow)
+    DomainPatternSet::new(patterns, GlobalWildcard::Allow, None)
 }
 
 pub(crate) fn compile_denylist(patterns: &[String]) -> Result<DomainPatternSet> {
-    DomainPatternSet::new(patterns, GlobalWildcard::Reject)
+    DomainPatternSet::new(patterns, GlobalWildcard::Reject, None)
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +153,7 @@ impl DomainPattern {
     pub(crate) fn allows(&self, candidate: &DomainPattern) -> bool {
         match self {
             DomainPattern::Exact(domain) => match candidate {
-                DomainPattern::Exact(candidate) => domain_eq(candidate, domain),
+                DomainPattern::Exact(candidate) => candidate == domain,
                 _ => false,
             },
             DomainPattern::SubdomainsOnly(domain) => match candidate {
@@ -179,35 +179,17 @@ impl DomainPattern {
 }
 
 fn parse_domain_for_constraints(domain: &str) -> String {
-    let domain = domain.trim().trim_end_matches('.');
-    if domain.is_empty() {
-        return String::new();
+    let host = normalize_host(domain);
+    if host.contains(['*', '?', '%']) || host.parse::<Ipv6Addr>().is_ok() {
+        return host;
     }
-    let host = if domain.starts_with('[') && domain.ends_with(']') {
-        &domain[1..domain.len().saturating_sub(1)]
-    } else {
-        domain
-    };
-    if host.contains('*') || host.contains('?') || host.contains('%') {
-        return domain.to_string();
-    }
-    match UrlHost::parse(host) {
+    match UrlHost::parse(&host) {
         Ok(host) => host.to_string(),
         Err(_) => String::new(),
     }
 }
 
-fn normalize_domain(domain: &str) -> String {
-    domain.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn domain_eq(left: &str, right: &str) -> bool {
-    normalize_domain(left) == normalize_domain(right)
-}
-
 fn is_subdomain_or_equal(child: &str, parent: &str) -> bool {
-    let child = normalize_domain(child);
-    let parent = normalize_domain(parent);
     if child == parent {
         return true;
     }
@@ -215,8 +197,6 @@ fn is_subdomain_or_equal(child: &str, parent: &str) -> bool {
 }
 
 fn is_strict_subdomain(child: &str, parent: &str) -> bool {
-    let child = normalize_domain(child);
-    let parent = normalize_domain(parent);
     child != parent && child.ends_with(&format!(".{parent}"))
 }
 

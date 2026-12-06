@@ -358,7 +358,6 @@ fn cleanup_synthetic_mount_targets_removes_only_empty_mount_targets() {
     let empty_dir = temp_dir.path().join(".agents");
     let non_empty_file = temp_dir.path().join("non-empty");
     let missing_file = temp_dir.path().join(".missing");
-    std::fs::write(&empty_file, "").expect("write empty file");
     std::fs::create_dir(&empty_dir).expect("create empty dir");
     std::fs::write(&non_empty_file, "keep").expect("write nonempty file");
 
@@ -383,8 +382,8 @@ fn cleanup_synthetic_mount_targets_removes_only_empty_mount_targets() {
 fn synthetic_mount_registry_root_is_unique_to_effective_user() {
     let effective_uid = unsafe { libc::geteuid() };
     assert_eq!(
-        synthetic_mount_registry_root(),
-        std::env::temp_dir()
+        MountRegistry::current().shared,
+        Path::new("/tmp")
             .canonicalize()
             .expect("resolve temp directory")
             .join(format!(
@@ -401,15 +400,12 @@ fn cleanup_synthetic_mount_targets_waits_for_other_active_registrations() {
     let target = crate::bwrap::SyntheticMountTarget::missing_empty_directory(&empty_dir);
 
     let registrations = register_synthetic_mount_targets(std::slice::from_ref(&target));
-    let active_marker = registrations[0].marker_dir.join("1");
-    std::fs::write(&active_marker, "").expect("write active marker");
+    let second = register_synthetic_mount_targets(std::slice::from_ref(&target));
 
     cleanup_synthetic_mount_targets(&registrations);
     assert!(empty_dir.exists());
 
-    std::fs::remove_file(active_marker).expect("remove active marker");
-    let registrations = register_synthetic_mount_targets(std::slice::from_ref(&target));
-    cleanup_synthetic_mount_targets(&registrations);
+    cleanup_synthetic_mount_targets(&second);
 
     assert!(!empty_dir.exists());
 }
@@ -421,9 +417,6 @@ fn cleanup_synthetic_mount_targets_removes_transient_file_after_concurrent_owner
     let first_target = crate::bwrap::SyntheticMountTarget::missing(&empty_file);
 
     let first_registrations = register_synthetic_mount_targets(&[first_target]);
-    std::fs::write(&empty_file, "").expect("write transient empty file");
-    let active_marker = first_registrations[0].marker_dir.join("1");
-    std::fs::write(&active_marker, SYNTHETIC_MOUNT_MARKER_SYNTHETIC).expect("write active marker");
     let metadata = std::fs::symlink_metadata(&empty_file).expect("stat empty file");
     let second_target =
         crate::bwrap::SyntheticMountTarget::existing_empty_file(&empty_file, &metadata);
@@ -432,7 +425,6 @@ fn cleanup_synthetic_mount_targets_removes_transient_file_after_concurrent_owner
     cleanup_synthetic_mount_targets(&first_registrations);
     assert!(empty_file.exists());
 
-    std::fs::remove_file(active_marker).expect("remove active marker");
     cleanup_synthetic_mount_targets(&second_registrations);
 
     assert!(!empty_file.exists());
@@ -479,13 +471,13 @@ fn cleanup_protected_create_targets_removes_path_despite_active_marker() {
     let target = crate::bwrap::ProtectedCreateTarget::missing(&dot_git);
 
     let registrations = register_protected_create_targets(std::slice::from_ref(&target));
-    let active_marker = registrations[0].marker_dir.join("1");
-    std::fs::write(&active_marker, PROTECTED_CREATE_MARKER).expect("write active marker");
+    let second = register_protected_create_targets(&[target]);
     std::fs::write(&dot_git, "").expect("create protected path");
 
     let violation = cleanup_protected_create_targets(&registrations);
     assert!(violation);
     assert!(!dot_git.exists());
+    assert!(!cleanup_protected_create_targets(&second));
 }
 
 #[test]

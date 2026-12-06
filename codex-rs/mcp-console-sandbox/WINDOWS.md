@@ -36,11 +36,19 @@ When a writable directory contains a read-only path, the runner grants read acce
 
 Managed TCP proxies require `allowLocalBinding: true`, because MXC host-loopback access is bidirectional. Explicit false, active SOCKS5 UDP, and Unix-socket grants fail preflight. The proxy validates allow/deny policy and admits clients by membership in the retained workload Job.
 
+The runner applies the sandbox permission ceiling's filesystem restrictions after workspace, temporary-directory and private-storage grants. `filesystem.deny_write` caps the final MXC write grants, including nested grants and generated volume children. Existing files retain ordinary read access. A missing protected name beneath an existing writable directory stays denied for the launch. For both `filesystem.deny` and `filesystem.deny_write`, MXC holds directory handles without delete sharing so writable ancestors retain their names until the workload retires. Full denials through junctions also pin the link and require a denial covering its direct target. Other processes must also wait to rename those directories. Setup rejects write restrictions that cross reparse points or missing writable directories because the full path cannot be held stable.
+
+A domain filter requires a restricted network. The host-loopback grant used for managed proxies also permits connections to other host listeners, so a Windows launch cannot enforce selective domain access on an enabled network. With an empty `domains.allow_only` list, the runner validates any supplied proxy configuration, starts no proxy and leaves the network closed. Other domain filters require the proxy to be absent.
+
+Windows rejects `deny_local_binding: true` in the runner's `permission_ceiling` field. MXC can restrict traffic but has no operation for prohibiting socket binding inside the sandbox.
+
 Proxy destination lookups use Windows system DNS. Downloads require no administrator approval, AppContainer profile provisioning, or custom firewall rules; the proxy does not open a separate DNS transport. Destination and resolved-address checks remain in the existing proxy connector.
 
 ## Lifetime and storage
 
 Each workload has a non-breakaway Job. The retained parent process handle and the waiting frontend define its lifetime. Successful retirement requires zero active Job members; private temporary storage is removed only after that native receipt. Every Windows exit-status bit is preserved. Binary stdin and inherited output handles do not delay retirement indefinitely.
+
+The supervising runner holds filesystem ceiling pins outside the workload Job. If it cannot confirm zero active members within five seconds, it reports failed retirement and keeps the pins until the Job is empty. After confirming the Job is empty, the runner removes private storage and exits with status 125. Forcibly terminating the runner itself closes its handles and forfeits the retirement receipt.
 
 Private storage uses `lifecycle.private_tmp` and is independent of filesystem built-in selection. Storage removal retries sharing violations and retained image mappings for up to five seconds. Native image-mapping failures are distinguished from permission denials, which fail immediately. Cleanup does not follow reparse points or change the attributes of surviving hard links. Other errors and persistent mapping or sharing failures withhold success. Runner loss closes kill-on-close Jobs but does not guarantee storage deletion.
 

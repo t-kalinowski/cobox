@@ -12,6 +12,8 @@ mod lifecycle;
 mod native_entry;
 #[path = "lifecycle/ownership_tests.rs"]
 mod ownership;
+#[path = "policy/permission_ceiling_tests.rs"]
+mod permission_ceiling;
 #[path = "policy/policy_tests.rs"]
 mod policy;
 #[cfg(target_os = "linux")]
@@ -31,6 +33,9 @@ mod startup;
 mod terminal;
 #[path = "transport/transport_tests.rs"]
 mod transport;
+#[cfg(target_os = "linux")]
+#[path = "policy/write_ceiling_tests.rs"]
+mod write_ceiling;
 
 use codex_utils_cargo_bin::cargo_bin;
 use pretty_assertions::assert_eq;
@@ -151,6 +156,42 @@ fn valid_bootstrap_launches_one_command() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"launched\n");
     assert_eq!(output.stderr, b"");
+}
+
+#[test]
+fn invalid_permission_ceiling_domains_report_only_field_index_and_reason() {
+    for (field, pattern, reason) in [
+        (
+            "allow_only",
+            "private{sample}.invalid",
+            "unsupported domain pattern syntax",
+        ),
+        (
+            "deny",
+            "private**sample.invalid",
+            "unsupported repeated wildcard",
+        ),
+        (
+            "deny",
+            "private[sample].invalid",
+            "brackets are only supported for IPv6 literals or [*]",
+        ),
+        ("allow_only", "*.", "domain pattern is empty"),
+        ("deny", "*", "unsupported global wildcard domain pattern"),
+    ] {
+        let mut value = request(&["/bin/echo", "launched"]);
+        value["permission_ceiling"]["network"]["domains"][field] =
+            json!(["earlier.example.invalid", pattern]);
+        let output = run(frame(&value), &[]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!(
+                "mcp-console-sandbox: sandbox permission ceiling network.domains.{field}[1]: {reason}\n"
+            )
+        );
+    }
 }
 
 #[test]

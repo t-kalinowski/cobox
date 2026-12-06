@@ -55,6 +55,275 @@ fn workspace_profile_reads_existing_metadata() -> Result<()> {
 }
 
 #[test]
+fn filesystem_write_ceiling_preserves_ordinary_reads_and_denies() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let protected = root.join("editable/protected");
+    let nested = protected.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    for name in ["readable", "ordinary-denied", "ceiling-denied"] {
+        std::fs::write(nested.join(name), name)?;
+    }
+    let unreadable = root.join("unreadable");
+    std::fs::create_dir(&unreadable)?;
+    std::fs::write(unreadable.join("note"), "note")?;
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$capped = $env:TEST_CAPPED -eq 'true'
+$editable = Join-Path (Get-Location) 'editable'
+$nested = Join-Path $editable 'protected/nested'
+$renamed = Join-Path (Get-Location) 'renamed'
+function Expect-Denied($operation) {
+    try { & $operation } catch [UnauthorizedAccessException] { return }
+    catch [IO.IOException] {
+        if (($_.Exception.HResult -band 0xffff) -eq 32) { return }
+        throw
+    }
+    throw 'expected access denied'
+}
+$readable = Join-Path $nested 'readable'
+if ([IO.File]::ReadAllText($readable) -ne 'readable') { throw 'read failed' }
+Expect-Denied { [IO.File]::ReadAllText((Join-Path $nested 'ordinary-denied')) }
+Expect-Denied { [IO.File]::ReadAllText((Join-Path (Get-Location) 'unreadable/note')) }
+$stronger = Join-Path $nested 'ceiling-denied'
+$absent = Join-Path (Get-Location) 'missing'
+if ($capped) {
+    Expect-Denied { [IO.File]::AppendAllText($readable, 'changed') }
+    Expect-Denied { [IO.File]::Delete($readable) }
+    Expect-Denied { [IO.File]::WriteAllText((Join-Path $nested 'new'), 'new') }
+    Expect-Denied { [IO.File]::ReadAllText($stronger) }
+    Expect-Denied { [IO.File]::WriteAllText($absent, 'new') }
+    Expect-Denied { [IO.Directory]::Move($editable, $renamed) }
+} else {
+    [IO.File]::WriteAllText($readable, 'readable')
+    [IO.File]::WriteAllText((Join-Path $nested 'new'), 'new')
+    [IO.File]::Delete((Join-Path $nested 'new'))
+    [IO.File]::WriteAllText($absent, 'new')
+    [IO.File]::Delete($absent)
+    if ([IO.File]::ReadAllText($stronger) -ne 'ceiling-denied') { throw 'read failed' }
+    [IO.Directory]::Move($editable, $renamed)
+    [IO.Directory]::Move($renamed, $editable)
+}
+[IO.File]::WriteAllText((Join-Path $editable 'sibling'), 'allowed')
+Write-Output 'access checked'
+"#;
+    for capped in [false, true] {
+        let mut policy = json!({"filesystem":{"kind":"restricted","entries":[
+            {"path":{"type":"special","value":{"kind":"root"}},"access":"read"},
+            {"path":{"type":"path","path":root},"access":"write"},
+            {"path":{"type":"path","path":nested},"access":"write"},
+            {"path":{"type":"path","path":nested.join("ordinary-denied")},"access":"deny"},
+            {"path":{"type":"path","path":unreadable},"access":"deny"}
+        ]},"network":"restricted"});
+        if capped {
+            policy["permission_ceiling"] = json!({"filesystem":{
+                "deny_write":[protected, unreadable.join("note"), root.join("missing")],
+                "deny":[nested.join("ceiling-denied")]
+            }});
+        }
+        let output = Command::new(cargo_bin("mcp-console-sandbox")?)
+            .current_dir(&root)
+            .env("CONSOLE_POLICY", policy.to_string())
+            .env("TEST_CAPPED", capped.to_string())
+            .args([
+                "--config-env",
+                "CONSOLE_POLICY",
+                "--",
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .output()?;
+        assert!(output.status.success(), "{capped}: {output:?}");
+        assert_eq!(output.stdout, b"access checked\r\n");
+        assert_eq!(std::fs::read(nested.join("readable"))?, b"readable");
+        assert_eq!(std::fs::read(root.join("editable/sibling"))?, b"allowed");
+        assert!(!root.join("missing").exists() && !nested.join("new").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn project_root_grants_are_materialized_before_the_ceiling() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir(&workspace)?;
+    std::fs::write(directory.path().join("ordinary-file"), "fixture")?;
+    let mut policy = json!({"filesystem":{"kind":"restricted","entries":[
+        {"path":{"type":"special","value":{"kind":"root"}},"access":"read"},
+        {"path":{"type":"special","value":{"kind":"project_roots","subpath":"../ordinary-file/unused"}},"access":"write"}
+    ]},"network":"restricted"});
+    for capped in [false, true] {
+        if capped {
+            policy["permission_ceiling"] =
+                json!({"filesystem":{"deny":[workspace.join("private")]}});
+        }
+        let output = console(policy.clone())?
+            .current_dir(&workspace)
+            .arg("echo ready")
+            .output()?;
+        assert_eq!(
+            (output.status.code(), output.stdout, output.stderr),
+            (Some(0), b"ready\r\n".to_vec(), vec![])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_write_grant_retains_a_literal_tilde_directory() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let name = root.file_name().unwrap();
+    let grant = root.join("~").join(name);
+    let home = codex_utils_absolute_path::AbsolutePathBufGuard::home_directory().unwrap();
+    let mut policy = json!({"filesystem":{"kind":"restricted","entries":[
+        {"path":{"type":"special","value":{"kind":"root"}},"access":"read"},
+        {"path":{"type":"path","path":root},"access":"write"},
+        {"path":{"type":"path","path":grant},"access":"write"}
+    ]},"network":"restricted"});
+    for capped in [false, true] {
+        if capped {
+            policy["permission_ceiling"] = json!({"filesystem":{"deny_write":[home.join(name)]}});
+        }
+        let output = console(policy.clone())?
+            .current_dir(&root)
+            .env("TEST_NAME", name)
+            .arg(r"mkdir ~\%TEST_NAME% && echo allowed>~\%TEST_NAME%\sibling")
+            .output()?;
+        assert!(output.status.success(), "{capped}: {output:?}");
+        assert_eq!(std::fs::read(grant.join("sibling"))?, b"allowed\r\n");
+        std::fs::remove_dir_all(root.join("~"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_protected_leaf_retains_its_directory_until_exit() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let parent = root.join("editable");
+    std::fs::create_dir(&parent)?;
+    let policy = json!({"extends":":workspace","workspace":root,
+        "permission_ceiling":{"filesystem":{"deny":[parent.join("missing")]}}});
+    let output = console(policy)?
+        .current_dir(&root)
+        .arg(r"dir /a /b editable && echo allowed>editable\sibling")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!output.stdout.is_empty());
+    assert_eq!(std::fs::read(parent.join("sibling"))?, b"allowed\r\n");
+    assert_eq!(std::fs::read_dir(&parent)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn full_filesystem_ceiling_keeps_parent_stable_and_sibling_writable() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let parent = root.join("editable");
+    std::fs::create_dir(&parent)?;
+    let protected = parent.join("note");
+    let sibling = parent.join("sibling");
+    std::fs::write(&protected, "protected")?;
+    let junction = root.join("editable-link");
+    let created = Command::new("cmd.exe")
+        .current_dir(&root)
+        .args(["/d", "/c", "mklink", "/J", "editable-link", "editable"])
+        .output()?;
+    anyhow::ensure!(created.status.success(), "create junction: {created:?}");
+    for (ceiling, ancestor) in [
+        (json!({"deny":[protected]}), &parent),
+        (
+            json!({"deny":[protected],"deny_write":[protected]}),
+            &parent,
+        ),
+        (json!({"deny":[junction.join("note")]}), &junction),
+    ] {
+        let policy = json!({"extends":":workspace", "workspace":root, "network":"restricted",
+            "permission_ceiling":{"filesystem":ceiling}});
+        let run = || -> Result<_> {
+            Ok(console(policy.clone())?
+                .current_dir(&root)
+                .arg(r"echo allowed>editable\sibling")
+                .output()?)
+        };
+        // A host handle requesting delete access conflicts with an ancestor
+        // lease. Opening and closing it does not modify the directory.
+        let hold = std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(ancestor)?;
+        let busy = run()?;
+        assert_eq!(busy.status.code(), Some(1), "{busy:?}");
+        assert!(busy.stdout.is_empty() && !sibling.exists());
+        drop(hold);
+        let ready = run()?;
+        assert!(ready.status.success(), "{ready:?}");
+        assert_eq!(std::fs::read(&sibling)?, b"allowed\r\n");
+        assert_eq!(std::fs::read(&protected)?, b"protected");
+        std::fs::remove_file(&sibling)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn filesystem_write_ceiling_rejects_unstable_paths_before_launch() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    std::fs::create_dir(root.join("documents"))?;
+    let junction = Command::new("cmd.exe")
+        .current_dir(&root)
+        .args(["/d", "/c", "mklink", "/J", "private-alias", "documents"])
+        .output()?;
+    anyhow::ensure!(junction.status.success(), "create junction: {junction:?}");
+    for (path, reason) in [
+        ("private-alias", "reparse point"),
+        ("private-missing/note", "missing writable directory"),
+    ] {
+        let output = console(json!({
+            "extends":":workspace", "workspace":root, "network":"restricted",
+            "permission_ceiling":{"filesystem":{"deny_write":[root.join(path)]}}
+        }))?
+        .current_dir(&root)
+        .arg("echo launched")
+        .output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8(output.stderr)?;
+        assert!(diagnostic.contains("filesystem.deny_write"), "{diagnostic}");
+        assert!(diagnostic.contains(reason), "{diagnostic}");
+        assert!(!diagnostic.contains("private-"), "{diagnostic}");
+    }
+    Ok(())
+}
+
+#[test]
 fn short_directory_name_grants_the_same_write_as_its_long_name() -> Result<()> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStrExt;
@@ -296,6 +565,37 @@ fn public_mxc_proxy_projects_environment_and_enforces_allow_and_deny() -> Result
         }
     }
     origin.join().expect("origin thread")?;
+    Ok(())
+}
+
+#[test]
+fn empty_domain_allowlist_closes_host_egress() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?.to_string();
+    let ordinary = json!({"extends":":read-only","network":"enabled"});
+    let mut capped = json!({"extends":":read-only","network":"restricted"});
+    capped["permission_ceiling"] = json!({"network":{"domains":{"allow_only":[]}}});
+    let mut capped_proxy = capped.clone();
+    capped_proxy["proxy"] = proxy(
+        /*allow_local_binding*/ true, /*allow_destination*/ true,
+    );
+    for (config, expected) in [
+        (ordinary, "connected"),
+        (capped, "blocked"),
+        (capped_proxy, "blocked"),
+    ] {
+        let output = Command::new(cargo_bin("mcp-console-sandbox")?)
+            .env("CONSOLE_POLICY", config.to_string())
+            .args(["--config-env", "CONSOLE_POLICY", "--"])
+            .arg(cargo_bin("mcp-console-sandbox-fixture")?)
+            .args(["connect", &address])
+            .output()?;
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
+    }
     Ok(())
 }
 

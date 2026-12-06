@@ -15,7 +15,10 @@ use super::encode;
 
 fn command(args: Vec<String>) -> MxcCommand {
     MxcCommand {
+        supervised_filesystem: None,
         permissions: PermissionProfile::read_only(),
+        deny: Vec::new(),
+        deny_write: Vec::new(),
         sandbox_policy_cwd: PathBuf::from("workspace"),
         managed_network: None,
         command: args,

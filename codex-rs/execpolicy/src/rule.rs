@@ -167,6 +167,7 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
         ));
     }
 
+    let bracketed = host.starts_with('[');
     if let Some(stripped) = host.strip_prefix('[') {
         let Some((inside, rest)) = stripped.split_once(']') else {
             return Err(Error::InvalidRule(
@@ -191,7 +192,8 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
         host = candidate;
     }
 
-    let normalized = host.trim_end_matches('.').trim().to_ascii_lowercase();
+    let normalized = codex_utils_string::normalize_ip_literal(host, bracketed)
+        .unwrap_or_else(|| host.trim_end_matches('.').trim().to_ascii_lowercase());
     if normalized.is_empty() {
         return Err(Error::InvalidRule(
             "network_rule host cannot be empty".to_string(),

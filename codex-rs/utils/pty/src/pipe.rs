@@ -284,17 +284,7 @@ async fn spawn_process_with_stdin_mode(
     };
     let wait_handle: JoinHandle<()> = tokio::spawn(async move {
         let status = child.wait().await;
-        #[cfg(windows)]
-        if let Some(job) = owned_job {
-            // Root-wait failure must still stop descendants behind retained handles.
-            let retired = tokio::task::spawn_blocking(move || crate::retire_job(&job)).await;
-            if !matches!(retired, Ok(Ok(()))) || status.is_err() {
-                log::error!("Windows supervised wait failed: {status:?}; retirement: {retired:?}");
-                // Neither the channel nor the cached exit code may claim retirement.
-                return;
-            }
-        }
-        let code = match status {
+        let code = match &status {
             Ok(status) => {
                 #[cfg(windows)]
                 if let Some(job) = wait_job
@@ -304,10 +294,31 @@ async fn spawn_process_with_stdin_mode(
                         "Windows pipe failed to preserve descendants after root exit: {err}"
                     );
                 }
-                exit_code_from_status(status)
+                Some(exit_code_from_status(*status))
             }
-            Err(_) => -1,
+            Err(_) => None,
         };
+        #[cfg(windows)]
+        let code = if let Some(job) = owned_job {
+            // A failed command wait must still retire the Job. A confirmed
+            // late retirement permits cleanup but always reports failure.
+            if let Err(error) = &status {
+                log::error!("Windows supervised command wait failed: {error}");
+            }
+            let retired = tokio::task::spawn_blocking(move || crate::retire_job(&job)).await;
+            match retired {
+                Ok(Ok(receipt)) => Some(receipt.exit_code(code)),
+                error => {
+                    log::error!(
+                        "Windows supervised wait failed: {status:?}; retirement: {error:?}"
+                    );
+                    return;
+                }
+            }
+        } else {
+            code
+        };
+        let code = code.unwrap_or(-1);
         wait_exit_status.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut guard) = wait_exit_code.lock() {
             *guard = Some(code);

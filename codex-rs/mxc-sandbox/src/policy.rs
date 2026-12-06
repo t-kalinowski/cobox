@@ -43,6 +43,8 @@ type NativePaths = HashMap<PathUri, PathBuf>;
 /// Invalid inputs or unsupported permissions encountered during policy translation.
 #[derive(Debug, Error)]
 pub enum PolicyError {
+    #[error("Windows MXC could not resolve filesystem policy with {0}")]
+    CeilingResolution(&'static str),
     #[error("MXC command must not be empty")]
     EmptyCommand,
     #[error("MXC requires an absolute policy working directory")]
@@ -114,25 +116,15 @@ pub(super) fn materialize_temporary_paths(
     Ok(policy)
 }
 
-pub(super) fn build_request(
+fn filesystem_grants(
     command: &MxcCommand,
-    command_cwd: &Path,
-    env: Vec<String>,
+    env: &[String],
     volume_roots: &[PathBuf],
     platform_read_roots: &[PathBuf],
-) -> Result<ExecutionRequest, PolicyError> {
-    if command.command.is_empty() {
-        return Err(PolicyError::EmptyCommand);
-    }
-    let permissions = &command.permissions;
+) -> Result<crate::SupervisedFilesystem, PolicyError> {
     let cwd = &command.sandbox_policy_cwd;
-    if !cwd.is_absolute() {
-        return Err(PolicyError::RelativePolicyCwd);
-    }
-    if !command_cwd.is_absolute() {
-        return Err(PolicyError::RelativeCommandCwd);
-    }
-    let policy = materialize_temporary_paths(permissions.file_system_sandbox_policy(), &env)?;
+    let policy =
+        materialize_temporary_paths(command.permissions.file_system_sandbox_policy(), env)?;
     // The permission matcher and native API must see the same path spelling,
     // including when a read-only child of a writable directory is absent.
     #[cfg(windows)]
@@ -246,6 +238,48 @@ pub(super) fn build_request(
     // Resolve equal-path write overrides before reaching MXC so the native
     // API receives one effective access mode for each path identity.
     read.retain(|key, _| !write.contains_key(key) && !deny.contains_key(key));
+    // Expansion can introduce aliases. Resolve their precedence before applying a ceiling.
+    let policy = normalize_policy(ContainerPolicy {
+        readwrite_paths: unicode_paths(write)?,
+        readonly_paths: unicode_paths(read)?,
+        denied_paths: unicode_paths(deny)?,
+        ..Default::default()
+    })?;
+    Ok(crate::SupervisedFilesystem {
+        readwrite_paths: policy.readwrite_paths,
+        readonly_paths: policy.readonly_paths,
+        denied_paths: policy.denied_paths,
+    })
+}
+
+pub(super) fn build_request(
+    command: &MxcCommand,
+    command_cwd: &Path,
+    env: Vec<String>,
+    volume_roots: &[PathBuf],
+    platform_read_roots: &[PathBuf],
+) -> Result<ExecutionRequest, PolicyError> {
+    if command.command.is_empty() {
+        return Err(PolicyError::EmptyCommand);
+    }
+    let permissions = &command.permissions;
+    let cwd = &command.sandbox_policy_cwd;
+    if !cwd.is_absolute() {
+        return Err(PolicyError::RelativePolicyCwd);
+    }
+    if !command_cwd.is_absolute() {
+        return Err(PolicyError::RelativeCommandCwd);
+    }
+    let paths = match &command.supervised_filesystem {
+        Some(paths) => paths.clone(),
+        None => filesystem_grants(command, &env, volume_roots, platform_read_roots).map_err(
+            |error| {
+                command
+                    .ceiling_field()
+                    .map_or(error, PolicyError::CeilingResolution)
+            },
+        )?,
+    };
     let network_enabled = permissions.network_sandbox_policy().is_enabled();
     let proxied = command.managed_network.is_some();
     if let Some(network) = &command.managed_network {
@@ -290,7 +324,7 @@ pub(super) fn build_request(
             ports: Vec::new(),
         });
     }
-    let mut request = ExecutionRequest {
+    let request = ExecutionRequest {
         script_code: cmdline_from_argv_for_context(
             &command.command,
             CommandLineContext::WindowsCreateProcess,
@@ -302,9 +336,9 @@ pub(super) fn build_request(
         env,
         policy: ContainerPolicy {
             capabilities: vec!["registryRead".to_owned()],
-            readwrite_paths: unicode_paths(write)?,
-            readonly_paths: unicode_paths(read)?,
-            denied_paths: unicode_paths(deny)?,
+            readwrite_paths: paths.readwrite_paths,
+            readonly_paths: paths.readonly_paths,
+            denied_paths: paths.denied_paths,
             fallback: FallbackPolicy {
                 allow_dacl_mutation: false,
             },
@@ -339,13 +373,12 @@ pub(super) fn build_request(
         },
         ..Default::default()
     };
-    // Reconcile aliases introduced by expansion. MXC/PSEC separately enforces
-    // restrictions on junction-resolved targets at access time.
-    request.policy = normalize_policy(request.policy)?;
     Ok(request)
 }
 
-fn normalize_policy(mut policy: ContainerPolicy) -> Result<ContainerPolicy, PolicyError> {
+pub(super) fn normalize_policy(
+    mut policy: ContainerPolicy,
+) -> Result<ContainerPolicy, PolicyError> {
     let mut logger = Logger::new(Mode::Buffer);
     if let Some(normalized) =
         normalize_object_conflicts(&policy, &mut logger).map_err(PolicyError::PolicyResolution)?

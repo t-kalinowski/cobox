@@ -91,10 +91,16 @@ pub fn validate_local_directory_path(path: &Path) -> Result<()> {
     match components.next() {
         Some(Component::Prefix(prefix))
             if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => {}
-        _ => bail!(
-            "directory path must have a local disk prefix: {}",
-            path.display()
-        ),
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "directory path must have a local disk prefix: {}",
+                    path.display()
+                ),
+            )
+            .into());
+        }
     }
     for component in components {
         match component {
@@ -163,10 +169,13 @@ fn local_directory_nt_path(path: &Path) -> Result<Vec<u16>> {
             .position(|unit| *unit == 0)
             .unwrap_or(length as usize),
     );
-    ensure!(
-        is_disk_volume(&nt_path),
-        "directory drive must resolve directly to a disk volume"
-    );
+    if !is_disk_volume(&nt_path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "directory drive must resolve directly to a disk volume",
+        )
+        .into());
+    }
     for unit in source.into_iter().skip(source_offset + 2) {
         nt_path.push(if unit == b'/' as u16 {
             b'\\' as u16

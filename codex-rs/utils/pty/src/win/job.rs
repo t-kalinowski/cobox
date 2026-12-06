@@ -35,6 +35,7 @@ unsafe extern "system" {
 #[derive(Debug)]
 pub struct JobObject {
     handle: OwnedHandle,
+    pub(super) guarded_retirement: Option<super::retirement::GuardedRetirement>,
     pub(crate) supervised_launch_claimed: AtomicBool,
     // A mutex makes the state check, Job Object API call, and state update
     // atomic with respect to concurrent preserve and terminate requests.
@@ -57,6 +58,7 @@ impl JobObject {
 
         Ok(Self {
             handle,
+            guarded_retirement: None,
             supervised_launch_claimed: AtomicBool::new(/*v*/ false),
             preserve_descendants: Mutex::new(false),
         })

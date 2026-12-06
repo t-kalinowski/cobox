@@ -53,6 +53,11 @@ pub async fn prepare(
         "macos_seatbelt_profile_extension is supported only on macOS"
     );
     let (mut filesystem, network) = crate::profiles::resolve(&request)?;
+    request.permission_ceiling.validate_resolved_policy(
+        &filesystem,
+        network,
+        request.proxy.as_ref(),
+    )?;
     let mut environment = request.environment;
     if let Some(storage) = storage {
         #[cfg(target_os = "macos")]
@@ -82,6 +87,12 @@ pub async fn prepare(
             );
         }
     }
+    let filesystem_ceiling = request.permission_ceiling.apply_filesystem(
+        &mut filesystem,
+        &request.cwd,
+        request.workspace.as_ref().unwrap_or(&request.cwd),
+        storage.map(|storage| storage.root.as_path()),
+    )?;
     let permissions = PermissionProfile::from_runtime_permissions(&filesystem, network);
     let manager = SandboxManager::default();
     // Managed launches require native init for target setup and retirement,
@@ -103,13 +114,21 @@ pub async fn prepare(
         sandbox != SandboxType::None || request.macos_seatbelt_profile_extension.is_none(),
         "a Seatbelt extension requires native enforcement"
     );
+    #[cfg(target_os = "macos")]
+    let socks_enabled = request
+        .proxy
+        .as_ref()
+        .is_some_and(|config| config.enable_socks5);
     let proxy = if let Some(config) = request.proxy {
         Some(
             NetworkProxy::builder()
-                .state(Arc::new(NetworkProxyState::from_remote_launch_config(
-                    RemoteNetworkProxyLaunchConfig::new(config),
-                    codex_network_proxy::Platform::native(),
-                )?))
+                .state(Arc::new(
+                    NetworkProxyState::from_remote_launch_config_with_domain_filter(
+                        RemoteNetworkProxyLaunchConfig::new(config),
+                        codex_network_proxy::Platform::native(),
+                        request.permission_ceiling.domain_filter()?,
+                    )?,
+                ))
                 .build()
                 .await?,
         )
@@ -138,6 +157,8 @@ pub async fn prepare(
         environment,
         proxy_environment: proxy_environment.keys().cloned().collect(),
         excluded_environment: request.excluded_environment,
+        #[cfg(target_os = "linux")]
+        deny_local_binding: request.permission_ceiling.denies_local_binding(),
         command: request.command,
         seatbelt: None,
     };
@@ -178,6 +199,12 @@ pub async fn prepare(
             profile.policy.push('\n');
             profile.policy.push_str(&extension);
         }
+        let endpoints = proxy
+            .as_ref()
+            .map(|proxy| (proxy.http_addr(), socks_enabled.then(|| proxy.socks_addr())));
+        request
+            .permission_ceiling
+            .append_seatbelt_network_rules(&mut profile.policy, endpoints)?;
         // KERN_PROCARGS2 can expose the host's launch environment despite
         // deny-default and the ordinary same-sandbox process-info allowance.
         // Explicitly deny outside-sandbox reads while retaining peer queries.
@@ -196,6 +223,45 @@ pub async fn prepare(
                 .parameters
                 .push(("RUNNER_PRIVATE_ROOT".to_owned(), storage.root.clone()));
             profile.policy.push_str("\n(allow file-write* (subpath (param \"RUNNER_PRIVATE_DATA\")))\n(deny file-write* (literal (param \"RUNNER_PRIVATE_ROOT\")))\n");
+        }
+        // Final denies come after all trusted application/native additions.
+        // Use parameters so literal path bytes never become Scheme source.
+        let restrictions = filesystem_ceiling
+            .deny
+            .iter()
+            .map(|path| ("file-read* file-write*", path))
+            .chain(
+                filesystem_ceiling
+                    .deny_write
+                    .iter()
+                    .map(|path| ("file-write*", path)),
+            );
+        let mut pinned = std::collections::HashSet::new();
+        for (index, (operations, path)) in restrictions.enumerate() {
+            let key = format!("RUNNER_CEILING_DENY_{index}");
+            profile.parameters.push((key.clone(), path.to_path_buf()));
+            profile.policy.push_str(&format!(
+                "\n(deny {operations} (subpath (param \"{key}\")))\n"
+            ));
+            for (depth, ancestor) in path.as_path().ancestors().enumerate() {
+                if !pinned.insert(ancestor) {
+                    // A previous path has already protected the rest of this chain.
+                    break;
+                }
+                let key = format!("RUNNER_CEILING_ANCESTOR_{index}_{depth}");
+                profile
+                    .parameters
+                    .push((key.clone(), ancestor.to_path_buf()));
+                profile.policy.push_str(&format!(
+                    "(deny file-write-unlink (literal (param \"{key}\")))\n"
+                ));
+                profile.policy.push_str(&format!(
+                    "(deny file-write-create (require-all (vnode-type SYMLINK) (literal (param \"{key}\"))))\n"
+                ));
+            }
+        }
+        if !filesystem_ceiling.deny.is_empty() || !filesystem_ceiling.deny_write.is_empty() {
+            profile.restrict_descriptor_writes();
         }
         setup.seatbelt = Some(crate::native::Seatbelt {
             policy: profile.policy,
@@ -267,8 +333,14 @@ pub async fn prepare(
             windows_sandbox_level: WindowsSandboxLevel::Disabled,
         })?;
         let mut command = Command::new(&native.command[0]);
+        command.args(["--target-setup-fd", &setup_fd.to_string()]);
+        for path in &filesystem_ceiling.deny {
+            command.arg("--ceiling-deny").arg(path.as_path());
+        }
+        for path in &filesystem_ceiling.deny_write {
+            command.arg("--deny-write").arg(path.as_path());
+        }
         command
-            .args(["--target-setup-fd", &setup_fd.to_string()])
             .args(&native.command[1..])
             .env_clear()
             .envs(native.env);

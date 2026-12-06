@@ -29,7 +29,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::linux_run_main::synthetic_mount_registry_root;
+use crate::linux_run_main::MountRegistry;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::permissions::is_protected_metadata_name;
@@ -70,7 +70,11 @@ pub(crate) const WSLG_DISTRO_ROOT: &str = "/mnt/wslg/distro";
 
 /// Options that control how bubblewrap is invoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BwrapOptions {
+pub(crate) struct BwrapOptions<'a> {
+    /// Full ceiling denials are also ordinary deny entries in the filesystem policy.
+    pub ceiling_deny: &'a [PathBuf],
+    /// Subtract writes from ordinary mounts without adding any readable root.
+    pub deny_write: &'a [PathBuf],
     /// Whether to mount a fresh `/proc`; disabled by `--no-proc` or mount fallback.
     pub mount_proc: bool,
     /// Explicitly reuse the caller's PID namespace instead of creating one.
@@ -92,9 +96,11 @@ pub(crate) struct BwrapOptions {
     pub glob_scan_max_depth: Option<usize>,
 }
 
-impl Default for BwrapOptions {
+impl Default for BwrapOptions<'_> {
     fn default() -> Self {
         Self {
+            ceiling_deny: &[],
+            deny_write: &[],
             mount_proc: true,
             inherit_pid_namespace: false,
             network_mode: BwrapNetworkMode::FullAccess,
@@ -136,13 +142,13 @@ pub(crate) struct BwrapArgs {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     dev: u64,
     ino: u64,
 }
 
 impl FileIdentity {
-    fn from_metadata(metadata: &Metadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
         Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
@@ -215,6 +221,10 @@ impl SyntheticMountTarget {
         }
     }
 
+    pub(crate) fn mark_synthetic(&mut self) {
+        self.pre_existing_path = None;
+    }
+
     pub(crate) fn preserves_pre_existing_path(&self) -> bool {
         self.pre_existing_path.is_some()
     }
@@ -260,13 +270,17 @@ pub(crate) fn create_bwrap_command_args(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
     command_cwd: &Path,
-    options: BwrapOptions,
+    options: BwrapOptions<'_>,
 ) -> Result<BwrapArgs> {
     let unreadable_globs =
         file_system_sandbox_policy.get_unreadable_globs_with_cwd(sandbox_policy_cwd);
     // Full disk write normally skips bwrap, but unreadable glob patterns still
     // need concrete bwrap masks for the matches expanded below.
-    if file_system_sandbox_policy.has_full_disk_write_access() && unreadable_globs.is_empty() {
+    if file_system_sandbox_policy.has_full_disk_write_access()
+        && unreadable_globs.is_empty()
+        && options.ceiling_deny.is_empty()
+        && options.deny_write.is_empty()
+    {
         return if options.network_mode == BwrapNetworkMode::FullAccess
             && !options.require_process_isolation
         {
@@ -290,7 +304,10 @@ pub(crate) fn create_bwrap_command_args(
     )
 }
 
-fn create_bwrap_flags_full_filesystem(command: Vec<String>, options: BwrapOptions) -> BwrapArgs {
+fn create_bwrap_flags_full_filesystem(
+    command: Vec<String>,
+    options: BwrapOptions<'_>,
+) -> BwrapArgs {
     let mut args = vec![
         "--new-session".to_string(),
         "--die-with-parent".to_string(),
@@ -337,9 +354,28 @@ fn create_bwrap_flags(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
     command_cwd: &Path,
-    options: BwrapOptions,
+    options: BwrapOptions<'_>,
 ) -> Result<BwrapArgs> {
+    // A fresh procfs is mounted after the filesystem masks and is also used
+    // by namespace setup. A host path mask cannot constrain that mount.
+    let procfs = Path::new("/proc");
+    if options
+        .ceiling_deny
+        .iter()
+        .any(|path| path.starts_with(procfs) || procfs.starts_with(path))
+    {
+        return Err(CodexErr::Fatal(
+            "filesystem.deny cannot cover the Linux /proc mount or its contents".to_owned(),
+        ));
+    }
     if options.mask_wslg_distro {
+        for path in options.deny_write {
+            crate::wslg::ensure_supported_path(path).map_err(|_| {
+                CodexErr::Fatal(
+                    "filesystem.deny_write cannot select the WSLg distro alias".to_owned(),
+                )
+            })?;
+        }
         let granted_paths = file_system_sandbox_policy.entries.iter().flat_map(|entry| {
             FileSystemSandboxPolicy::restricted(vec![entry.clone()])
                 .get_readable_roots_with_cwd(sandbox_policy_cwd)
@@ -362,18 +398,13 @@ fn create_bwrap_flags(
         synthetic_mount_targets,
         protected_create_targets,
     } = create_filesystem_args(file_system_sandbox_policy, sandbox_policy_cwd, options)?;
+    let freeze_private_root = filesystem_args.first().is_some_and(|arg| arg == "--tmpfs")
+        && (!options.ceiling_deny.is_empty() || !options.deny_write.is_empty());
     let normalized_command_cwd = normalize_command_cwd_for_bwrap(command_cwd);
     let mut args = Vec::new();
     args.push("--new-session".to_string());
     args.push("--die-with-parent".to_string());
     args.extend(filesystem_args);
-    if options.mask_wsl_interop {
-        // WSL's Windows-process bridge uses Unix sockets under /run/WSL.
-        // Mask them after all filesystem binds so network access cannot bypass
-        // the Linux filesystem policy by launching an unrestricted Windows process.
-        args.push("--tmpfs".to_string());
-        args.push(WSL_INTEROP_DIR.to_string());
-    }
     if (options.mask_wsl_interop || options.mask_wslg_distro) && !options.mount_proc {
         // Without a fresh procfs, the root bind retains the host procfs.
         // Hide it so host process roots cannot restore the masked WSL views.
@@ -396,6 +427,11 @@ fn create_bwrap_flags(
     if options.mount_proc {
         args.push("--proc".to_string());
         args.push("/proc".to_string());
+    }
+    if freeze_private_root {
+        // Finish creating mount destinations first. This nonrecursive remount
+        // leaves the explicitly granted writable mounts intact.
+        args.extend(["--remount-ro".to_owned(), "/".to_owned()]);
     }
     if normalized_command_cwd.as_path() != command_cwd {
         // Bubblewrap otherwise inherits the helper's logical cwd, which can be
@@ -437,7 +473,7 @@ fn create_bwrap_flags(
 fn create_filesystem_args(
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     cwd: &Path,
-    options: BwrapOptions,
+    options: BwrapOptions<'_>,
 ) -> Result<BwrapArgs> {
     let daemon_directory = codex_uds::prepare_shared_daemon_socket_directory()?;
     let daemon_directories = crate::daemon_mounts::daemon_socket_mask_paths(
@@ -457,13 +493,75 @@ fn create_filesystem_args(
         .collect::<Vec<_>>();
     if writable_roots.is_empty()
         && file_system_sandbox_policy.has_full_disk_write_access()
-        && !unreadable_globs.is_empty()
+        && (!unreadable_globs.is_empty() || !options.deny_write.is_empty())
     {
         writable_roots.push(WritableRoot {
             root: AbsolutePathBuf::from_absolute_path("/")?,
             read_only_subpaths: Vec::new(),
             protected_metadata_names: Vec::new(),
         });
+    }
+    let mut allowed_write_paths = Vec::with_capacity(writable_roots.len());
+    for writable_root in &writable_roots {
+        let root = writable_root.root.as_path();
+        allowed_write_paths.push(root.to_path_buf());
+        if let Some(target) = canonical_target_if_symlinked_path(root) {
+            allowed_write_paths.push(target);
+        }
+    }
+    let dev = Path::new("/dev");
+    let shm = Path::new("/dev/shm");
+    // The synthetic device tree is distinct from the host. A full denial
+    // below a device directory can pin host parents only if that directory
+    // is itself a host mount. Binding "/" also restores the host /dev/shm.
+    for path in options.ceiling_deny {
+        if let Some(child) = path
+            .ancestors()
+            .skip(/*n*/ 1)
+            .find(|parent| parent.parent() == Some(dev))
+            && !allowed_write_paths.iter().any(|root| {
+                root == dev
+                    || root == child
+                    || (root == Path::new("/") && child == shm && shm.is_dir())
+            })
+        {
+            return Err(CodexErr::Fatal(
+                "filesystem.deny requires a mounted directory beneath /dev for nested paths on Linux".to_owned(),
+            ));
+        }
+    }
+    // A write ceiling only subtracts from actual writable mounts. Adding ordinary
+    // Read entries would expose host data under a denied or ungranted ancestor.
+    for path in options.deny_write {
+        if options.mask_wsl_interop && path.starts_with(WSL_INTEROP_DIR) {
+            continue; // The final private interop mount is empty and read-only.
+        }
+        if [Path::new("/dev"), Path::new("/proc")]
+            .iter()
+            .any(|virtual_root| path.starts_with(virtual_root) || virtual_root.starts_with(path))
+        {
+            return Err(CodexErr::Fatal(
+                "filesystem.deny_write cannot cover the Linux /dev or /proc mount or its contents"
+                    .to_owned(),
+            ));
+        }
+        if first_symlink_with_writable_parent(path, |parent| {
+            writable_roots
+                .iter()
+                .any(|root| root.is_path_writable(parent))
+        })
+        .is_some()
+        {
+            return Err(CodexErr::Fatal(
+                "filesystem.deny_write cannot cross a writable symbolic link on Linux".to_owned(),
+            ));
+        }
+        let path = AbsolutePathBuf::from_absolute_path(path)?;
+        for writable in &mut writable_roots {
+            if path != writable.root && writable.is_path_writable(path.as_path()) {
+                writable.read_only_subpaths.push(path.clone());
+            }
+        }
     }
     let missing_auto_metadata_read_only_project_root_subpaths: HashSet<PathBuf> =
         file_system_sandbox_policy
@@ -525,9 +623,20 @@ fn create_filesystem_args(
         .into_iter()
         .map(AbsolutePathBuf::into_path_buf),
     );
+    if options.mask_wsl_interop {
+        // A fresh empty mount below hides every host interop socket. Do not
+        // plan child masks against host inodes that will not exist there.
+        unreadable_roots.retain(|root| {
+            !options.ceiling_deny.contains(root)
+                || root == Path::new(WSL_INTEROP_DIR)
+                || !root.starts_with(WSL_INTEROP_DIR)
+        });
+    }
     unreadable_roots.sort();
     unreadable_roots.dedup();
 
+    let readable_roots = file_system_sandbox_policy.get_readable_roots_with_cwd(cwd);
+    let mut read_mounts = HashSet::new();
     let mut args = if file_system_sandbox_policy.has_full_disk_read_access() {
         // Read-only root, then mount a minimal device tree.
         // In bubblewrap (`bubblewrap.c`, `SETUP_MOUNT_DEV`), `--dev /dev`
@@ -551,10 +660,9 @@ fn create_filesystem_args(
             "/dev".to_string(),
         ];
 
-        let mut readable_roots: BTreeSet<PathBuf> = file_system_sandbox_policy
-            .get_readable_roots_with_cwd(cwd)
-            .into_iter()
-            .map(PathBuf::from)
+        let mut readable_roots: BTreeSet<PathBuf> = readable_roots
+            .iter()
+            .map(AbsolutePathBuf::to_path_buf)
             .collect();
         if file_system_sandbox_policy.include_platform_defaults() {
             readable_roots.extend(
@@ -598,6 +706,7 @@ fn create_filesystem_args(
                 } else {
                     root
                 };
+                read_mounts.insert(mount_root.clone());
                 args.push("--ro-bind".to_string());
                 args.push(path_to_string(&mount_root));
                 args.push(path_to_string(&mount_root));
@@ -608,22 +717,23 @@ fn create_filesystem_args(
         args
     };
     if args[0] == "--ro-bind" {
+        read_mounts.insert(PathBuf::from("/"));
         append_daemon_socket_masks(&mut args, Path::new("/"), &daemon_directories)?;
     }
+    let mut masks = DenyMounts {
+        ceiling: options.ceiling_deny,
+        read_mounts,
+        files: HashSet::new(),
+        overlays: HashMap::new(),
+        missing: BTreeSet::new(),
+        track_overlays: !unreadable_roots.is_empty() || !options.deny_write.is_empty(),
+    };
     let mut bwrap_args = BwrapArgs {
         args,
         preserved_files: Vec::new(),
         synthetic_mount_targets: Vec::new(),
         protected_create_targets: Vec::new(),
     };
-    let mut allowed_write_paths = Vec::with_capacity(writable_roots.len());
-    for writable_root in &writable_roots {
-        let root = writable_root.root.as_path();
-        allowed_write_paths.push(root.to_path_buf());
-        if let Some(target) = canonical_target_if_symlinked_path(root) {
-            allowed_write_paths.push(target);
-        }
-    }
     let unreadable_paths: HashSet<PathBuf> = unreadable_roots.iter().cloned().collect();
     let mut sorted_writable_roots = writable_roots;
     sorted_writable_roots.sort_by_key(|writable_root| path_depth(writable_root.root.as_path()));
@@ -633,7 +743,7 @@ fn create_filesystem_args(
     // Mask only the unreadable ancestors that sit outside every writable root.
     // Unreadable paths nested under a broader writable root are applied after
     // that broader root is bound, then reopened by any deeper writable child.
-    let mut unreadable_ancestors_of_writable_roots: Vec<PathBuf> = unreadable_roots
+    let mut masks_before_writable_binds: Vec<PathBuf> = unreadable_roots
         .iter()
         .filter(|path| {
             let unreadable_root = path.as_path();
@@ -646,11 +756,50 @@ fn create_filesystem_args(
         })
         .cloned()
         .collect();
-    unreadable_ancestors_of_writable_roots.sort_by_key(|path| path_depth(path));
-
-    for unreadable_root in &unreadable_ancestors_of_writable_roots {
-        append_unreadable_root_args(&mut bwrap_args, unreadable_root, &allowed_write_paths)?;
+    // A denied sibling of a reopened subtree stays under the parent's mask.
+    // Process it with that parent unless a bind reaches its physical path.
+    let masked_targets: Vec<_> = masks_before_writable_binds
+        .iter()
+        .filter_map(|path| masks.destination(path))
+        .collect();
+    let (covered_before_writes, masks_after_writable_binds): (Vec<_>, Vec<_>) = unreadable_roots
+        .iter()
+        .filter(|path| {
+            !allowed_write_paths
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+        })
+        .cloned()
+        .partition(|path| {
+            path.canonicalize().is_ok_and(|target| {
+                (masks_before_writable_binds
+                    .iter()
+                    .any(|parent| path.starts_with(parent))
+                    || masks.destination(path).is_some_and(|destination| {
+                        masked_targets
+                            .iter()
+                            .any(|parent| destination.starts_with(parent))
+                    }))
+                    && !allowed_write_paths
+                        .iter()
+                        .any(|root| target.starts_with(root) || root.starts_with(&target))
+            })
+        });
+    masks_before_writable_binds.extend(covered_before_writes);
+    let mut grant_modes: HashMap<PathBuf, FileSystemAccessMode> = readable_roots
+        .into_iter()
+        .map(|path| (path.into_path_buf(), FileSystemAccessMode::Read))
+        .collect();
+    for path in &allowed_write_paths {
+        grant_modes.insert(path.clone(), FileSystemAccessMode::Write);
     }
+    append_unreadable_roots_args(
+        &mut bwrap_args,
+        &masks_before_writable_binds,
+        &allowed_write_paths,
+        &grant_modes,
+        &mut masks,
+    )?;
 
     for writable_root in &sorted_writable_roots {
         let root = writable_root.root.as_path();
@@ -672,7 +821,21 @@ fn create_filesystem_args(
         let redundant_root_alias =
             binds_file_system_root && root != Path::new("/") && mount_root == Path::new("/");
         if !redundant_root_alias {
-            bwrap_args.args.push("--bind".to_string());
+            // Keep narrower grants visible, even when they reopen an ordinary
+            // unreadable ancestor. The ceiling changes only their mount access.
+            let write_denied = options
+                .deny_write
+                .iter()
+                .any(|path| root.starts_with(path) || mount_root.starts_with(path));
+            let access = if write_denied {
+                FileSystemAccessMode::Read
+            } else {
+                FileSystemAccessMode::Write
+            };
+            masks.rebind(mount_root, access);
+            bwrap_args
+                .args
+                .push(if write_denied { "--ro-bind" } else { "--bind" }.to_string());
             bwrap_args.args.push(path_to_string(mount_root));
             bwrap_args.args.push(path_to_string(mount_root));
             if mount_root == Path::new("/") {
@@ -685,6 +848,42 @@ fn create_filesystem_args(
                     "/dev/shm".to_string(),
                     "/dev/shm".to_string(),
                 ]);
+            }
+            // Keep the ceiling's path stable while leaving siblings writable.
+            // Bind existing writable parent directories before ordinary masks
+            // and read-only carveouts are reapplied to this root.
+            if !write_denied {
+                let mut parents = BTreeSet::new();
+                for path in options.ceiling_deny.iter().chain(options.deny_write) {
+                    let Ok(relative) = path.strip_prefix(mount_root) else {
+                        continue;
+                    };
+                    for suffix in relative
+                        .ancestors()
+                        .skip(/*n*/ 1)
+                        .take_while(|p| !p.as_os_str().is_empty())
+                    {
+                        let parent = mount_root.join(suffix);
+                        // The root bind just installed a minimal /dev and a separate
+                        // /dev/shm mount. Other explicit device binds run later.
+                        if mount_root == Path::new("/")
+                            && parent.starts_with(dev)
+                            && (parent == shm || !parent.starts_with(shm))
+                        {
+                            continue;
+                        }
+                        if parent.is_dir() && writable_root.is_path_writable(&root.join(suffix)) {
+                            parents.insert(parent);
+                        }
+                    }
+                }
+                for parent in parents {
+                    bwrap_args.args.extend([
+                        "--bind".to_owned(),
+                        path_to_string(&parent),
+                        path_to_string(&parent),
+                    ]);
+                }
             }
             append_daemon_socket_masks(&mut bwrap_args.args, mount_root, &daemon_directories)?;
         }
@@ -753,30 +952,66 @@ fn create_filesystem_args(
             if deferred_read_only_subpaths.contains(&subpath) {
                 continue;
             }
+            if (!options.ceiling_deny.is_empty() || !options.deny_write.is_empty())
+                && !subpath.exists()
+                && let Some(missing) = first_missing_mount_component(&subpath)
+            {
+                // A full denial owns its missing mountpoint and cleanup lease.
+                // A read-only parent already prevents creating the carveout.
+                if options
+                    .ceiling_deny
+                    .iter()
+                    .any(|path| path.starts_with(&missing))
+                    || (!options.deny_write.is_empty()
+                        && missing.parent().is_some_and(|parent| {
+                            let destination = masks.destination(parent);
+                            masks.access_at(destination.as_deref().unwrap_or(parent))
+                                == Some(FileSystemAccessMode::Read)
+                        }))
+                {
+                    continue;
+                }
+            }
+            if options.deny_write.contains(&subpath)
+                && let Some(missing) = first_missing_mount_component(&subpath)
+                && !missing.file_name().is_some_and(is_protected_metadata_name)
+                && is_within_allowed_write_paths(&missing, &allowed_write_paths)
+            {
+                append_missing_empty_file_bind_data_args(&mut bwrap_args, &missing)?;
+                masks.rebind(&missing, FileSystemAccessMode::Read);
+                continue;
+            }
+            let before = bwrap_args.args.len();
             append_read_only_subpath_args(
                 &mut bwrap_args,
                 &subpath,
                 &allowed_write_paths,
                 &daemon_directories,
             )?;
+            if bwrap_args.args.len() != before {
+                masks.rebind(&subpath, FileSystemAccessMode::Read);
+            }
         }
         // Protect the registry only where a writable bind exposes it. Apply
         // this before deny masks so a denied parent stays hidden, rather than
         // trying to recreate the registry beneath an already read-only tmpfs.
-        let registry_root = synthetic_mount_registry_root();
-        let registry_mount = if registry_root.starts_with(mount_root) {
-            Some(registry_root.as_path())
-        } else if mount_root.starts_with(&registry_root) {
-            Some(mount_root)
-        } else {
-            None
-        };
-        if let Some(registry_mount) = registry_mount {
-            fs::create_dir_all(&registry_root)?;
-            bwrap_args.args.push("--ro-bind".to_string());
-            bwrap_args.args.push(path_to_string(registry_mount));
-            bwrap_args.args.push(path_to_string(registry_mount));
-            append_daemon_socket_masks(&mut bwrap_args.args, registry_mount, &daemon_directories)?;
+        let registries = MountRegistry::current();
+        for registry in registries.reserved_paths() {
+            let mount = if registry.starts_with(mount_root) {
+                registry
+            } else if mount_root.starts_with(registry) {
+                mount_root
+            } else {
+                continue;
+            };
+            registries.reserve(registry)?;
+            masks.rebind(mount, FileSystemAccessMode::Read);
+            bwrap_args.args.extend([
+                "--ro-bind".to_string(),
+                path_to_string(mount),
+                path_to_string(mount),
+            ]);
+            append_daemon_socket_masks(&mut bwrap_args.args, mount, &daemon_directories)?;
         }
         let mut nested_unreadable_roots: Vec<PathBuf> = unreadable_roots
             .iter()
@@ -787,37 +1022,51 @@ fn create_filesystem_args(
             nested_unreadable_roots =
                 remap_paths_for_symlink_target(nested_unreadable_roots, root, target);
         }
-        nested_unreadable_roots.sort_by_key(|path| path_depth(path));
-        for unreadable_root in nested_unreadable_roots {
-            append_unreadable_root_args(&mut bwrap_args, &unreadable_root, &allowed_write_paths)?;
+        append_unreadable_roots_args(
+            &mut bwrap_args,
+            &nested_unreadable_roots,
+            &allowed_write_paths,
+            &grant_modes,
+            &mut masks,
+        )?;
+    }
+
+    append_unreadable_roots_args(
+        &mut bwrap_args,
+        &masks_after_writable_binds,
+        &allowed_write_paths,
+        &grant_modes,
+        &mut masks,
+    )?;
+    masks.apply_missing(&mut bwrap_args)?;
+
+    let already_hidden = |path: &Path| {
+        unreadable_roots.iter().any(|denied| {
+            path.starts_with(denied)
+                && !allowed_write_paths.iter().any(|root| {
+                    root.starts_with(denied) && (path.starts_with(root) || root.starts_with(path))
+                })
+        })
+    };
+    let interop = Path::new(WSL_INTEROP_DIR);
+    if options.mask_wsl_interop && !already_hidden(interop) {
+        // Replace the host interop directory after the last filesystem grant.
+        bwrap_args
+            .args
+            .extend(["--tmpfs".to_owned(), WSL_INTEROP_DIR.to_owned()]);
+        if options
+            .ceiling_deny
+            .iter()
+            .chain(options.deny_write)
+            .any(|path| path.starts_with(interop) || interop.starts_with(path))
+        {
+            bwrap_args
+                .args
+                .extend(["--remount-ro".to_owned(), WSL_INTEROP_DIR.to_owned()]);
         }
     }
 
-    let mut rootless_unreadable_roots: Vec<PathBuf> = unreadable_roots
-        .iter()
-        .filter(|path| {
-            let unreadable_root = path.as_path();
-            !allowed_write_paths
-                .iter()
-                .any(|root| unreadable_root.starts_with(root) || root.starts_with(unreadable_root))
-        })
-        .cloned()
-        .collect();
-    rootless_unreadable_roots.sort_by_key(|path| path_depth(path));
-    for unreadable_root in rootless_unreadable_roots {
-        append_unreadable_root_args(&mut bwrap_args, &unreadable_root, &allowed_write_paths)?;
-    }
-
-    if options.mask_wslg_distro
-        && !unreadable_roots.iter().any(|denied| {
-            let distro = Path::new(WSLG_DISTRO_ROOT);
-            distro.starts_with(denied)
-                && !allowed_write_paths.iter().any(|root| {
-                    root.starts_with(denied)
-                        && (distro.starts_with(root) || root.starts_with(distro))
-                })
-        })
-    {
+    if options.mask_wslg_distro && !already_hidden(Path::new(WSLG_DISTRO_ROOT)) {
         // Use the expanded masks, including symlink targets from deny globs.
         // An already hidden ancestor cannot accommodate a new child mount.
         // Otherwise apply this after every grant to exclude the duplicate view.
@@ -1301,11 +1550,9 @@ fn append_read_only_subpath_args(
         return Ok(());
     }
 
-    if !subpath.exists() {
-        if let Some(first_missing_component) = find_first_non_existent_component(subpath)
-            && is_within_allowed_write_paths(&first_missing_component, allowed_write_paths)
-        {
-            append_missing_read_only_subpath_args(bwrap_args, &first_missing_component)?;
+    if let Some(missing) = first_missing_mount_component(subpath) {
+        if is_within_allowed_write_paths(&missing, allowed_write_paths) {
+            append_missing_read_only_subpath_args(bwrap_args, &missing)?;
         }
         return Ok(());
     }
@@ -1330,9 +1577,9 @@ fn append_empty_file_bind_data_args(bwrap_args: &mut BwrapArgs, path: &Path) -> 
     Ok(())
 }
 
-fn append_empty_directory_args(bwrap_args: &mut BwrapArgs, path: &Path) {
+fn append_empty_directory_args(bwrap_args: &mut BwrapArgs, path: &Path, permissions: &str) {
     bwrap_args.args.push("--perms".to_string());
-    bwrap_args.args.push("555".to_string());
+    bwrap_args.args.push(permissions.to_string());
     bwrap_args.args.push("--tmpfs".to_string());
     bwrap_args.args.push(path_to_string(path));
     bwrap_args.args.push("--remount-ro".to_string());
@@ -1360,7 +1607,7 @@ fn append_missing_read_only_subpath_args(bwrap_args: &mut BwrapArgs, path: &Path
                 Err(error) => return Err(io::Error::from(error).into()),
             }
         }
-        append_empty_directory_args(bwrap_args, path);
+        append_empty_directory_args(bwrap_args, path, "555");
         bwrap_args
             .synthetic_mount_targets
             .push(SyntheticMountTarget::missing_empty_directory(path));
@@ -1395,7 +1642,7 @@ fn append_existing_empty_directory_args(
     path: &Path,
     metadata: &Metadata,
 ) {
-    append_empty_directory_args(bwrap_args, path);
+    append_empty_directory_args(bwrap_args, path, "555");
     bwrap_args
         .synthetic_mount_targets
         .push(SyntheticMountTarget::existing_empty_directory(
@@ -1403,38 +1650,222 @@ fn append_existing_empty_directory_args(
         ));
 }
 
-fn append_unreadable_root_args(
-    bwrap_args: &mut BwrapArgs,
-    unreadable_root: &Path,
-    allowed_write_paths: &[PathBuf],
-) -> Result<()> {
-    if let Some(symlink) =
-        first_writable_symlink_component_in_path(unreadable_root, allowed_write_paths)
-    {
-        /*
-         * Deny-read masks must fail closed when the protected path crosses a
-         * symlink that remains writable to the sandboxed process. Resolving and
-         * masking the symlink's current target is a TOCTTOU snapshot: bwrap would
-         * protect the old target while the logical path could later point
-         * somewhere else.
-         */
-        return Err(CodexErr::Fatal(format!(
-            "cannot enforce sandbox deny-read path {} because it crosses writable symlink {}",
-            unreadable_root.display(),
-            symlink.display()
-        )));
-    }
+/// A mask is installed at a destination in the sandbox mount namespace. Two
+/// read mounts of the same source have independent destinations.
+struct DenyMounts<'a> {
+    ceiling: &'a [PathBuf],
+    read_mounts: HashSet<PathBuf>,
+    files: HashSet<PathBuf>,
+    overlays: HashMap<PathBuf, FileSystemAccessMode>,
+    missing: BTreeSet<PathBuf>,
+    track_overlays: bool,
+}
 
-    if !unreadable_root.exists() {
-        if let Some(first_missing_component) = find_first_non_existent_component(unreadable_root)
-            && is_within_allowed_write_paths(&first_missing_component, allowed_write_paths)
-        {
-            append_missing_empty_file_bind_data_args(bwrap_args, &first_missing_component)?;
+impl DenyMounts<'_> {
+    /// Follow inherited links inside their own read mount. Its root is an
+    /// actual bind destination, even if that spelling is a symlink on the host.
+    /// An inherited link may lead into a different mounted destination.
+    fn destination(&self, path: &Path) -> Option<PathBuf> {
+        let mut spelling = path.to_owned();
+        'resolve: for _ in 0..=40 {
+            let Some(mount) = spelling.ancestors().find(|p| self.read_mounts.contains(*p)) else {
+                // Outside the host binds, the private root can receive the
+                // independently requested target mask. An inherited absolute
+                // symlink inside a read bind cannot itself be a mountpoint.
+                return (!spelling.starts_with("/dev")
+                    && !spelling
+                        .components()
+                        .any(|p| p == std::path::Component::ParentDir)
+                    && self.ceiling.iter().any(|deny| spelling.starts_with(deny)))
+                .then_some(spelling);
+            };
+            let mut current = mount.to_owned();
+            let mut parts = spelling.strip_prefix(mount).ok()?.components();
+            while let Some(part) = parts.next() {
+                if part == std::path::Component::ParentDir {
+                    if current == mount {
+                        return None;
+                    }
+                    current.pop();
+                    continue;
+                }
+                current.push(part);
+                if current.starts_with("/dev") || self.read_mounts.contains(&current) {
+                    return None;
+                }
+                match current.read_link() {
+                    Ok(target) => {
+                        spelling = current.parent()?.join(target).join(parts.as_path());
+                        continue 'resolve;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                    Err(_) => return None,
+                }
+            }
+            return (!current.starts_with("/dev")).then_some(current);
         }
-        return Ok(());
+        None
     }
 
-    append_existing_unreadable_path_args(bwrap_args, unreadable_root, allowed_write_paths)
+    fn rebind(&mut self, root: &Path, access: FileSystemAccessMode) {
+        if !self.track_overlays {
+            return;
+        }
+        let destination = self.destination(root).unwrap_or_else(|| root.to_path_buf());
+        self.files
+            .retain(|file| !file.starts_with(root) && !file.starts_with(&destination));
+        self.overlays
+            .retain(|path, _| !path.starts_with(&destination));
+        self.overlays.insert(destination, access);
+    }
+
+    fn overlay_at(&self, path: &Path) -> Option<(&Path, FileSystemAccessMode)> {
+        path.ancestors()
+            .find_map(|parent| self.overlays.get_key_value(parent))
+            .map(|(mount, access)| (mount.as_path(), *access))
+    }
+
+    fn access_at(&self, path: &Path) -> Option<FileSystemAccessMode> {
+        self.overlay_at(path).map(|(_, access)| access).or_else(|| {
+            path.ancestors()
+                .any(|p| self.read_mounts.contains(p))
+                .then_some(FileSystemAccessMode::Read)
+        })
+    }
+
+    // A missing name has no host inode to bind. Use the final parent mount:
+    // a writable bind can host a placeholder; a live read-only bind cannot.
+    fn apply_missing(&self, args: &mut BwrapArgs) -> Result<()> {
+        for path in &self.missing {
+            let access = path.parent().and_then(|parent| self.access_at(parent));
+            match access {
+                Some(FileSystemAccessMode::Write)
+                    if path.file_name().is_some_and(is_protected_metadata_name) =>
+                {
+                    append_empty_directory_args(args, path, "000");
+                    args.synthetic_mount_targets
+                        .push(SyntheticMountTarget::missing_empty_directory(path));
+                }
+                Some(FileSystemAccessMode::Write) => {
+                    args.args.extend(["--perms".to_owned(), "000".to_owned()]);
+                    append_missing_empty_file_bind_data_args(args, path)?;
+                }
+                Some(FileSystemAccessMode::Read) => {
+                    return Err(CodexErr::Fatal(
+                        "filesystem.deny cannot mask a missing path on a read-only mount on Linux"
+                            .to_owned(),
+                    ));
+                }
+                None if path.starts_with("/dev") => return Err(CodexErr::Fatal(
+                    "filesystem.deny cannot mask a missing path in the synthetic Linux device tree"
+                        .to_owned(),
+                )),
+                Some(FileSystemAccessMode::Deny) | None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Apply a consecutive group of masks. A later writable bind starts a new
+/// group so every denial below that bind is installed again.
+fn append_unreadable_roots_args(
+    bwrap_args: &mut BwrapArgs,
+    roots: &[PathBuf],
+    allowed_write_paths: &[PathBuf],
+    grant_modes: &HashMap<PathBuf, FileSystemAccessMode>,
+    masks: &mut DenyMounts,
+) -> Result<()> {
+    // A shallow alias may point below a deeper mask, or vice versa. Mount by
+    // physical depth so the containing directory is handled before its child.
+    let mut ordered: Vec<_> = roots
+        .iter()
+        .map(|root| (root, masks.destination(root)))
+        .collect();
+    ordered.sort_by_key(|(path, target)| path_depth(target.as_deref().unwrap_or(path)));
+    for (root, target) in ordered {
+        // Check the logical path even when an earlier mount covers it. Masking
+        // the current target of a writable symlink cannot protect its name.
+        if let Some(symlink) = first_writable_symlink_component_in_path(root, allowed_write_paths) {
+            if masks.ceiling.contains(root) {
+                return Err(CodexErr::Fatal(
+                    "filesystem.deny cannot cross a writable symbolic link on Linux".to_owned(),
+                ));
+            }
+            return Err(CodexErr::Fatal(format!(
+                "cannot enforce sandbox deny-read path {} because it crosses writable symlink {}",
+                root.display(),
+                symlink.display()
+            )));
+        }
+        // A narrower read grant requests access inside the directory mask.
+        // Unlike a writable bind, this planner cannot reopen it later. Keep
+        // the nested deny so the native setup rejection is preserved.
+        // A directory mask also covers existing children reached through a
+        // stable alias. Use both spellings for coverage, keeping the original
+        // destination for any mount that still needs to be installed.
+        let mut covered = false;
+        for path in std::iter::once(root.as_path()).chain(target.as_deref()) {
+            let Some((mask, FileSystemAccessMode::Deny)) = masks.overlay_at(path) else {
+                continue;
+            };
+            covered = true;
+            if path
+                .ancestors()
+                .take_while(|p| *p != mask)
+                .skip(/*n*/ 1)
+                .find_map(|p| grant_modes.get(p))
+                == Some(&FileSystemAccessMode::Read)
+            {
+                covered = false;
+                break;
+            }
+        }
+        if covered {
+            continue;
+        }
+        // An inherited link names its target in this mount. An absolute link
+        // cannot serve as a mount destination while bubblewrap builds the root.
+        let destination = if masks.ceiling.contains(root) {
+            target.as_ref().unwrap_or(root)
+        } else {
+            root
+        };
+        if masks.ceiling.contains(root)
+            && let Some(missing) = first_missing_mount_component(root)
+        {
+            if missing.is_symlink() {
+                return Err(CodexErr::Fatal(
+                    "filesystem.deny cannot mask a dangling symbolic link on Linux".to_owned(),
+                ));
+            }
+            let destination = missing
+                .parent()
+                .and_then(|p| masks.destination(p))
+                .zip(missing.file_name())
+                .map(|(parent, name)| parent.join(name));
+            masks.missing.insert(destination.unwrap_or(missing));
+            continue;
+        }
+        if root.exists() {
+            if masks.ceiling.contains(root)
+                && let Some(target) = &target
+                && target.is_file()
+                && !masks.files.insert(target.clone())
+            {
+                continue;
+            }
+            append_existing_unreadable_path_args(bwrap_args, destination, allowed_write_paths)?;
+            if root.is_dir() {
+                masks.rebind(destination, FileSystemAccessMode::Deny);
+            }
+        } else if let Some(missing) = first_missing_mount_component(root)
+            && is_within_allowed_write_paths(&missing, allowed_write_paths)
+        {
+            append_missing_empty_file_bind_data_args(bwrap_args, &missing)?;
+        }
+    }
+    Ok(())
 }
 
 fn append_existing_unreadable_path_args(
@@ -1478,7 +1909,24 @@ fn append_existing_unreadable_path_args(
 
     bwrap_args.args.push("--perms".to_string());
     bwrap_args.args.push("000".to_string());
-    append_empty_file_bind_data_args(bwrap_args, unreadable_root)
+    if crate::is_active_file_mount_placeholder(unreadable_root) {
+        append_missing_empty_file_bind_data_args(bwrap_args, unreadable_root)
+    } else {
+        append_empty_file_bind_data_args(bwrap_args, unreadable_root)
+    }
+}
+
+fn first_missing_mount_component(path: &Path) -> Option<PathBuf> {
+    let missing = find_first_non_existent_component(path);
+    let existing = match &missing {
+        Some(name) => name.parent()?,
+        None => path,
+    };
+    if crate::is_active_file_mount_placeholder(existing) {
+        Some(existing.to_owned())
+    } else {
+        missing
+    }
 }
 
 /// Returns true when `path` is under any allowed writable root.
@@ -1521,6 +1969,15 @@ fn first_writable_symlink_component_in_path(
     target_path: &Path,
     allowed_write_paths: &[PathBuf],
 ) -> Option<PathBuf> {
+    first_symlink_with_writable_parent(target_path, |parent| {
+        is_within_allowed_write_paths(parent, allowed_write_paths)
+    })
+}
+
+fn first_symlink_with_writable_parent(
+    target_path: &Path,
+    parent_is_writable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     /*
      * Walk the logical path and report the first symlink component that lives
      * under a writable root. These symlinks are mutable from inside the sandbox,
@@ -1550,9 +2007,9 @@ fn first_writable_symlink_component_in_path(
             Err(_) => break,
         };
 
-        if metadata.file_type().is_symlink()
-            && is_within_allowed_write_paths(&current, allowed_write_paths)
-        {
+        // Replacing the link requires write access to its parent. A symlink
+        // which is itself the writable root can have an immutable directory entry.
+        if metadata.file_type().is_symlink() && current.parent().is_some_and(&parent_is_writable) {
             return Some(current);
         }
     }
@@ -1608,6 +2065,390 @@ mod tests {
     use codex_utils_absolute_path::AbsolutePathBuf;
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
+
+    fn ceiling_mount_plan(
+        grants: &[(&Path, FileSystemAccessMode)],
+        deny: &[PathBuf],
+        deny_write: &[PathBuf],
+    ) -> Result<Vec<String>> {
+        let entries = grants
+            .iter()
+            .copied()
+            .chain(
+                deny.iter()
+                    .map(|p| (p.as_path(), FileSystemAccessMode::Deny)),
+            )
+            .map(|(path, access)| {
+                FileSystemSandboxEntry::new(
+                    AbsolutePathBuf::try_from(path)
+                        .expect("absolute path")
+                        .into(),
+                    access,
+                )
+            })
+            .collect();
+        create_bwrap_command_args(
+            vec!["/bin/true".to_owned()],
+            &FileSystemSandboxPolicy::restricted(entries),
+            Path::new("/"),
+            Path::new("/"),
+            BwrapOptions {
+                ceiling_deny: deny,
+                deny_write,
+                ..Default::default()
+            },
+        )
+        .map(|plan| plan.args)
+    }
+
+    #[test]
+    fn ceiling_mount_plan_finishes_the_private_root_read_only() {
+        let temp = TempDir::new().unwrap();
+        let grant = temp.path().join("out");
+        std::fs::create_dir(&grant).unwrap();
+        let absent = temp.path().join("private-name");
+        let path = std::slice::from_ref(&absent);
+        for (deny, deny_write) in [(path, &[][..]), (&[][..], path)] {
+            let args =
+                ceiling_mount_plan(&[(&grant, FileSystemAccessMode::Write)], deny, deny_write)
+                    .expect("scoped filesystem");
+            let root = args
+                .windows(2)
+                .position(|a| a == ["--remount-ro", "/"])
+                .unwrap();
+            let grant = path_to_string(&grant);
+            assert!(
+                args[..root]
+                    .windows(3)
+                    .any(|a| a == ["--bind", &grant, &grant])
+            );
+            assert!(args[..root].windows(2).any(|a| a == ["--proc", "/proc"]));
+        }
+    }
+
+    #[test]
+    fn ceiling_mount_plan_follows_a_link_between_scoped_read_mounts() {
+        let temp = TempDir::new().unwrap();
+        let left = temp.path().join("left");
+        let right = temp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let file = right.join("record");
+        std::fs::write(&file, []).unwrap();
+        let link = left.join("record");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let left_mount = (left.as_path(), FileSystemAccessMode::Read);
+        for grants in [
+            vec![left_mount],
+            vec![left_mount, (right.as_path(), FileSystemAccessMode::Read)],
+        ] {
+            let args = ceiling_mount_plan(&grants, &[link.clone(), file.clone()], &[]).unwrap();
+            if grants.len() == 2 {
+                assert_file_masked(&args, &file);
+            }
+            assert!(
+                !args
+                    .windows(3)
+                    .any(|a| a[0] == "--ro-bind-data" && a[2] == path_to_string(&link)),
+                "a read mount inherits the link; its mountpoint is the target"
+            );
+        }
+    }
+
+    #[test]
+    fn write_ceiling_mount_plan_accepts_a_link_in_a_read_only_carveout() {
+        let temp = TempDir::new().unwrap();
+        let readonly = temp.path().join("published");
+        std::fs::create_dir(&readonly).unwrap();
+        let file = temp.path().join("document");
+        std::fs::write(&file, []).unwrap();
+        let link = readonly.join("reference");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let args = ceiling_mount_plan(
+            &[
+                (temp.path(), FileSystemAccessMode::Write),
+                (&readonly, FileSystemAccessMode::Read),
+            ],
+            &[],
+            &[link, file.clone()],
+        )
+        .expect("stable directory entry");
+        let file = path_to_string(&file);
+        assert!(args.windows(3).any(|a| a == ["--ro-bind", &file, &file]));
+    }
+
+    #[test]
+    fn ceiling_mount_plan_respects_wsl_interop_mask_boundaries() {
+        let interop = PathBuf::from(WSL_INTEROP_DIR);
+        let run = PathBuf::from("/run");
+        for deny in [&interop, &run].into_iter().filter(|path| path.is_dir()) {
+            let entries = vec![
+                FileSystemSandboxEntry::new(
+                    AbsolutePathBuf::try_from("/").unwrap().into(),
+                    FileSystemAccessMode::Read,
+                ),
+                FileSystemSandboxEntry::new(
+                    AbsolutePathBuf::try_from(deny.as_path()).unwrap().into(),
+                    FileSystemAccessMode::Deny,
+                ),
+            ];
+            let args = create_bwrap_command_args(
+                vec!["/bin/true".to_owned()],
+                &FileSystemSandboxPolicy::restricted(entries),
+                Path::new("/"),
+                Path::new("/"),
+                BwrapOptions {
+                    ceiling_deny: std::slice::from_ref(deny),
+                    mask_wsl_interop: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .args;
+            let mask = args
+                .windows(2)
+                .position(|a| a == ["--remount-ro", &path_to_string(deny)])
+                .unwrap();
+            assert!(
+                !args[mask + 2..]
+                    .windows(2)
+                    .any(|a| a == ["--tmpfs", WSL_INTEROP_DIR])
+            );
+        }
+        let args = create_bwrap_command_args(
+            vec!["/bin/true".to_owned()],
+            &PermissionProfile::read_only().file_system_sandbox_policy(),
+            Path::new("/"),
+            Path::new("/"),
+            BwrapOptions {
+                deny_write: std::slice::from_ref(&run),
+                mask_wsl_interop: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .args;
+        assert!(
+            args.windows(4)
+                .any(|a| a == ["--tmpfs", WSL_INTEROP_DIR, "--remount-ro", WSL_INTEROP_DIR])
+        );
+    }
+
+    #[test]
+    fn ceiling_mount_plan_masks_each_separate_read_mount() {
+        let temp = TempDir::new().expect("temp dir");
+        let real = temp.path().join("real");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir_all(real.join("hidden")).expect("directory");
+        std::os::unix::fs::symlink(&real, &alias).expect("directory alias");
+        let args = ceiling_mount_plan(
+            &[
+                (&real, FileSystemAccessMode::Read),
+                (&alias, FileSystemAccessMode::Read),
+            ],
+            &[real.join("hidden"), alias.join("hidden")],
+            &[],
+        )
+        .expect("plan ceiling mounts");
+        for path in [real, alias] {
+            let root = path_to_string(&path);
+            let hidden = path_to_string(&path.join("hidden"));
+            let mount = args
+                .windows(3)
+                .position(|a| a == ["--ro-bind", &root, &root])
+                .expect("read mount");
+            assert!(
+                args[mount + 3..]
+                    .windows(2)
+                    .any(|a| a == ["--remount-ro", &hidden]),
+                "missing directory mask at {hidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn ceiling_mount_plan_keeps_directory_mask_coverage_inside_one_read_mount() {
+        let temp = TempDir::new().expect("temp dir");
+        let bundle = temp.path().join("bundle");
+        let records = bundle.join("records");
+        let link = bundle.join("shortcut");
+        std::fs::create_dir_all(&records).expect("directory");
+        std::fs::write(records.join("item"), []).expect("fixture");
+        std::os::unix::fs::symlink("records", &link).expect("directory alias");
+        let item = link.join("item");
+        let args = ceiling_mount_plan(
+            &[(&bundle, FileSystemAccessMode::Read)],
+            &[records.clone(), item.clone()],
+            &[],
+        )
+        .expect("plan ceiling mounts");
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--remount-ro", &path_to_string(&records)])
+        );
+        assert!(
+            !args
+                .windows(3)
+                .any(|a| a[0] == "--ro-bind-data" && a[2] == path_to_string(&item))
+        );
+    }
+
+    #[test]
+    fn ceiling_mount_plan_caps_write_through_a_stable_root_alias() {
+        let temp = TempDir::new().expect("temp dir");
+        let real = temp.path().join("real");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir_all(real.join("records")).expect("directory");
+        std::fs::write(real.join("records/entry"), []).expect("fixture");
+        std::os::unix::fs::symlink(&real, &alias).expect("directory alias");
+        let args = ceiling_mount_plan(
+            &[
+                (Path::new("/"), FileSystemAccessMode::Read),
+                (&alias, FileSystemAccessMode::Write),
+            ],
+            &[],
+            &[real.join("records/entry"), alias.join("records/entry")],
+        )
+        .expect("plan ceiling mounts");
+        let root = path_to_string(&real);
+        let record = path_to_string(&real.join("records/entry"));
+        let mount = args
+            .windows(3)
+            .position(|a| a == ["--bind", &root, &root])
+            .expect("writable root");
+        let parent = path_to_string(&real.join("records"));
+        let pin = args[mount + 3..]
+            .windows(3)
+            .position(|a| a == ["--bind", &parent, &parent])
+            .expect("retain writable parent");
+        assert!(
+            args[mount + 3 + pin + 3..]
+                .windows(3)
+                .any(|a| a == ["--ro-bind", &record, &record])
+        );
+    }
+
+    #[test]
+    fn ceiling_mount_plan_reuses_file_mask_from_a_writable_bind() {
+        let temp = TempDir::new().expect("temp dir");
+        let work = temp.path().join("work");
+        let alias = temp.path().join("alias");
+        let nested = work.join("nested");
+        std::fs::create_dir_all(&nested).expect("directory");
+        let record = nested.join("record");
+        std::fs::write(&record, []).expect("fixture");
+        std::os::unix::fs::symlink(&record, &alias).expect("file alias");
+        let directory_alias = temp.path().join("directory-alias");
+        std::os::unix::fs::symlink(&nested, &directory_alias).expect("directory alias");
+        let alias_record = directory_alias.join("record");
+        let args = ceiling_mount_plan(
+            &[
+                (Path::new("/"), FileSystemAccessMode::Read),
+                (&work, FileSystemAccessMode::Write),
+                (&nested, FileSystemAccessMode::Write),
+            ],
+            &[record.clone(), alias.clone(), alias_record.clone()],
+            &[],
+        )
+        .expect("plan ceiling mounts");
+        let root = path_to_string(&work);
+        let mount = args
+            .windows(3)
+            .position(|a| a == ["--bind", &root, &root])
+            .expect("writable root");
+        let nested = path_to_string(&nested);
+        let rebound = args
+            .windows(3)
+            .rposition(|a| a == ["--bind", &nested, &nested])
+            .expect("nested writable root");
+        assert_file_masked(&args[mount + 3..rebound], &record);
+        assert_file_masked(&args[rebound + 3..], &record);
+        for path in [alias, alias_record] {
+            assert!(
+                !args
+                    .windows(3)
+                    .any(|a| a[0] == "--ro-bind-data" && a[2] == path_to_string(&path)),
+                "unexpected additional file mask at {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn ceiling_mount_plan_caps_a_canonicalized_top_level_write_grant() {
+        let bin = Path::new("/bin");
+        if !bin.is_symlink() {
+            return; // This layout is specific to systems with a merged /usr.
+        }
+        let name = TempDir::new().expect("unique fixture name");
+        let relative = name.path().file_name().expect("name");
+        let logical = bin.join(relative);
+        let physical = bin.canonicalize().expect("canonical bin").join(relative);
+        let args = ceiling_mount_plan(
+            &[(bin, FileSystemAccessMode::Write)],
+            &[],
+            &[logical, physical.clone()],
+        )
+        .expect("plan write carveout");
+        assert_empty_file_bound_without_perms(&args, &physical);
+    }
+
+    #[test]
+    fn ceiling_mount_plan_masks_an_absolute_directory_alias_at_its_destination() {
+        let temp = TempDir::new().expect("temp dir");
+        let real = temp.path().join("target");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&real).expect("directory");
+        std::os::unix::fs::symlink(&real, &alias).expect("absolute alias");
+        let args = ceiling_mount_plan(
+            &[(Path::new("/"), FileSystemAccessMode::Read)],
+            &[alias.clone(), real.clone()],
+            &[],
+        )
+        .expect("plan directory mask");
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--tmpfs", &path_to_string(&real)])
+        );
+        assert!(
+            !args
+                .windows(2)
+                .any(|a| a == ["--tmpfs", &path_to_string(&alias)])
+        );
+    }
+
+    #[test]
+    fn ceiling_mount_plan_rejects_a_missing_full_deny_on_a_read_only_mount() {
+        let temp = TempDir::new().expect("temp dir");
+        let directory = temp.path().join("documents");
+        std::fs::create_dir(&directory).expect("read-only directory");
+        let absent = directory.join("private-record");
+        let read = (directory.as_path(), FileSystemAccessMode::Read);
+        for grants in [
+            vec![read],
+            vec![(temp.path(), FileSystemAccessMode::Write), read],
+        ] {
+            let error = ceiling_mount_plan(&grants, std::slice::from_ref(&absent), &[])
+                .expect_err("reject a live read mount without a mask");
+            assert_eq!(
+                error.to_string(),
+                "Fatal error: filesystem.deny cannot mask a missing path on a read-only mount on Linux"
+            );
+        }
+    }
+
+    #[test]
+    fn ceiling_mount_plan_uses_an_unreadable_placeholder_for_a_missing_full_deny() {
+        let temp = TempDir::new().expect("temp dir");
+        let absent = temp.path().join("record");
+        let args = ceiling_mount_plan(
+            &[(temp.path(), FileSystemAccessMode::Write)],
+            std::slice::from_ref(&absent),
+            &[],
+        )
+        .expect("plan missing full deny");
+        assert_file_masked(&args, &absent);
+    }
 
     #[test]
     fn default_unreadable_glob_scan_has_no_depth_cap() {
@@ -2055,7 +2896,7 @@ mod tests {
 
     #[test]
     fn registry_protection_precedes_denied_parent_mask() {
-        let registry_root = synthetic_mount_registry_root();
+        let registry_root = &MountRegistry::current().shared;
         let temp_root = registry_root.parent().expect("registry parent");
         let policy = FileSystemSandboxPolicy::restricted(vec![
             FileSystemSandboxEntry {
@@ -2076,7 +2917,7 @@ mod tests {
 
         let args = create_filesystem_args(&policy, Path::new("/"), BwrapOptions::default())
             .expect("filesystem args");
-        let registry_path = path_to_string(&registry_root);
+        let registry_path = path_to_string(registry_root);
         let temp_path = path_to_string(temp_root);
         let registry_bind = args
             .args
