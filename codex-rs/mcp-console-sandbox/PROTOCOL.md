@@ -93,15 +93,21 @@ grants retain the native setup behavior described below.
 A required private-storage tree overlapping either list is a setup error.
 
 On macOS, Seatbelt applies both lists after application extensions and protects
-the path components that name each restricted subtree. Unix write ceilings
-resolve each link in a chain. A link target can start with `..`. The runner
+the path components that name each restricted subtree. Unix resolves each link
+in either list, including links with missing targets. A link target can start with `..`. The runner
 rejects a parent component after a named component within the same link target.
-On Linux, paths overlapping the kernel mounts at `/dev` or `/proc`
-(including `/`) cannot carry a write ceiling. Linux also rejects write ceilings
-that cross writable symbolic links or use the WSLg distro alias.
-On Windows, MXC holds existing writable ancestor directories in place until
-the workload retires. This also prevents other processes from renaming them.
-MXC rejects write ceilings that cross a reparse point or a missing writable
+Path resolution errors identify the field and list index without printing the path.
+On Linux, both lists retain existing writable directory ancestors through launch.
+Neither list can cover `/proc`, any path beneath it, or the filesystem root.
+Paths overlapping `/dev` cannot carry a write ceiling. A full deny beneath a
+direct child of `/dev` requires an ordinary writable mount of `/dev` or that
+child. Linux also rejects write ceilings that cross writable symbolic links or
+use the WSLg distro alias.
+On Windows, MXC holds existing writable ancestor directories in place for both
+lists until the workload retires. This also prevents other processes from
+renaming them. A full deny through a junction holds the junction in place and
+requires a deny that covers its direct target. MXC rejects write ceilings that
+cross a reparse point. Either list rejects a missing writable intermediate
 directory. A missing leaf in an existing writable directory stays denied for
 that launch. The next launch resolves the path again.
 
@@ -110,6 +116,9 @@ the ordinary proxy policy and the filter. Within the filter, an omitted or null
 `allow_only` adds no restriction, an empty list blocks every destination, and a matching
 `deny` always wins. The proxy uses its ordinary hostname pattern syntax for
 both lists.
+Exact IPv6 literals match by address. A scoped rule also matches the interface
+identifier, including its case. An unscoped rule matches that address on any
+interface. In a bracketed URI host, `%25` encodes the zone delimiter.
 
 On Linux and macOS, send a managed proxy when filtering an enabled network.
 Disable upstream proxy routing and host Unix-socket grants on that proxy.
