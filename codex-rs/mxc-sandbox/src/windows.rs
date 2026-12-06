@@ -91,6 +91,11 @@ fn apply_filesystem_ceiling(
     let ordinary_write = std::mem::take(&mut policy.readwrite_paths);
     let ordinary_writable = |path: &Path| {
         path.ancestors().find_map(|parent| {
+            // A volume grant covers only the root itself. Its enumerated
+            // children have separate recursive grants in this policy.
+            if parent != path && parent.parent().is_none() {
+                return None;
+            }
             let matches = |entry: &String| {
                 parent
                     .to_str()
@@ -156,10 +161,16 @@ fn apply_filesystem_ceiling(
                         FILE_SHARE_READ | FILE_SHARE_WRITE,
                         DirectoryOpenDisposition::OpenExisting,
                     )
-                    .map_err(|_| {
-                        io::Error::other(format!(
-                            "Windows MXC could not pin a directory required by {field}"
-                        ))
+                    .map_err(|error| {
+                        let unsupported = error.downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::Unsupported);
+                        if unsupported {
+                            io::Error::other(format!(
+                                "Windows MXC requires a directly mounted local disk volume to pin directories for {field}"
+                            ))
+                        } else {
+                            io::Error::other(format!("Windows MXC could not pin a directory required by {field}"))
+                        }
                     })?;
                     protected_directories.insert(ancestor.to_path_buf(), handle);
                 }
@@ -334,18 +345,17 @@ pub(super) fn run(environment: Option<HashMap<String, String>>) -> Result<i32> {
         &platform_read_roots()?,
     )?;
     if command.deny.is_empty() && command.deny_write.is_empty() {
-        return crate::native::launch(&request);
+        return crate::native::launch(&request, /*redact_paths*/ false);
     }
     let _protected_directories =
         apply_filesystem_ceiling(&mut request.policy, &command.deny, &command.deny_write)?;
-    if command.deny_write.is_empty() {
-        return crate::native::launch(&request);
+    let redact_paths = !command.deny_write.is_empty();
+    if redact_paths {
+        request.policy = crate::policy::normalize_policy(request.policy).map_err(|_| {
+            anyhow::anyhow!("Windows MXC could not verify filesystem.deny_write path identities")
+        })?;
     }
-    request.policy = crate::policy::normalize_policy(request.policy).map_err(|_| {
-        anyhow::anyhow!("Windows MXC could not verify filesystem.deny_write path identities")
-    })?;
-    crate::native::launch(&request)
-        .map_err(|_| anyhow::anyhow!("Windows MXC could not launch with filesystem.deny_write"))
+    crate::native::launch(&request, redact_paths)
 }
 
 pub(super) fn volume_roots(

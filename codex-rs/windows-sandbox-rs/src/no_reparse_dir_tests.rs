@@ -176,12 +176,24 @@ fn local_directory_path_accepts_drive_and_verbatim_drive_paths() {
 }
 
 #[test]
-fn local_directory_path_rejects_relative_network_parent_and_stream_paths() {
+fn unc_directory_pins_report_unsupported_storage() {
+    for path in [r"\\server\share\test", r"\\?\UNC\server\share\test"] {
+        let error =
+            open_for_acl(Path::new(path), DirectoryOpenDisposition::OpenExisting).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::Unsupported)
+        );
+    }
+}
+
+#[test]
+fn local_directory_path_rejects_relative_parent_and_stream_paths() {
     for path in [
         r"relative\.codex",
         r"C:relative\.codex",
-        r"\\server\share\.codex",
-        r"\\?\UNC\server\share\.codex",
         r"\\.\C:\Users\alice",
         r"C:\Users\alice\..\other",
         r"C:\Users\alice\.codex:stream",

@@ -142,6 +142,58 @@ fn canonical_root(temp: &tempfile::TempDir) -> Result<PathBuf> {
     )
 }
 
+#[cfg(windows)]
+#[test]
+fn native_spawn_failure_with_a_write_ceiling_redacts_paths() -> Result<()> {
+    const CHILD: &str = "MXC_TEST_MISSING_COMMAND";
+    if std::env::var_os(CHILD).is_some() {
+        crate::run_main();
+    }
+    if !crate::is_available() {
+        anyhow::ensure!(
+            std::env::var("MCP_CONSOLE_SANDBOX_REQUIRE_MXC").as_deref() != Ok("1"),
+            "required native MXC is unavailable"
+        );
+        return Ok(());
+    }
+    let workspace = tempfile::tempdir()?;
+    let cwd = canonical_root(&workspace)?;
+    let ceiling = AbsolutePathBuf::from_absolute_path(cwd.join("fixture"))?;
+    let mut env = HashMap::new();
+    create_command_args(CreateMxcCommandArgsParams {
+        command: vec![
+            cwd.join("missing-command.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        permission_profile: &PermissionProfile::from_runtime_permissions(
+            &FileSystemSandboxPolicy::read_only(),
+            NetworkSandboxPolicy::Restricted,
+        ),
+        deny: &[],
+        deny_write: &[ceiling],
+        sandbox_policy_cwd: &cwd,
+        managed_network: None,
+        env: &mut env,
+    })?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::native_spawn_failure_with_a_write_ceiling_redacts_paths",
+            "--nocapture",
+        ])
+        .envs(env)
+        .env(CHILD, "1")
+        .current_dir(cwd)
+        .output()?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr)?.trim(),
+        "MXC launcher: Windows MXC could not spawn the command with filesystem.deny_write"
+    );
+    Ok(())
+}
+
 fn entry(path: &Path, access: FileSystemAccessMode) -> Result<FileSystemSandboxEntry> {
     Ok(FileSystemSandboxEntry::new(
         AbsolutePathBuf::from_absolute_path(path)?.into(),
