@@ -15,12 +15,7 @@ fn filtered_state(
         allow_upstream_proxy: false,
         ..NetworkProxyConfig::default()
     };
-    let patterns = |names: &[&str]| {
-        names
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-    };
+    let patterns = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
     config.set_allowed_domains(patterns(ordinary));
     NetworkProxyState::from_remote_launch_config_with_domain_filter(
         RemoteNetworkProxyLaunchConfig::new(RemoteNetworkProxyConfig::from_effective_config(
