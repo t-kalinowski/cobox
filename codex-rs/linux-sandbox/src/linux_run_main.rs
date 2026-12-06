@@ -124,6 +124,10 @@ pub struct LinuxSandboxCommand {
     #[arg(long = "apply-seccomp-then-exec", hide = true, default_value_t = false)]
     pub apply_seccomp_then_exec: bool,
 
+    /// The outer stage applied filesystem restrictions beyond the permission profile.
+    #[arg(long, hide = true, requires = "apply_seccomp_then_exec")]
+    pub filesystem_ceiling_active: bool,
+
     /// Effective managed-network policy prepared for this command launch.
     #[arg(
         long,
@@ -192,6 +196,7 @@ pub(crate) fn run_main_with_target_setup(
         permission_profile,
         use_legacy_landlock,
         apply_seccomp_then_exec,
+        filesystem_ceiling_active,
         managed_network,
         proxy_route_spec,
         verify_fd_mounts,
@@ -237,6 +242,10 @@ pub(crate) fn run_main_with_target_setup(
         network_sandbox_policy,
     } = resolve_permission_profile(permission_profile).unwrap_or_else(|err| panic!("{err}"));
     ensure_legacy_landlock_mode_supports_policy(use_legacy_landlock, &file_system_sandbox_policy);
+    let filesystem_ceiling_active =
+        filesystem_ceiling_active || !ceiling_deny.is_empty() || !deny_write.is_empty();
+    let restricted_filesystem =
+        filesystem_ceiling_active || !file_system_sandbox_policy.has_full_disk_write_access();
 
     // Inner stage: apply seccomp/no_new_privs after bubblewrap has already
     // established the filesystem view.
@@ -282,6 +291,7 @@ pub(crate) fn run_main_with_target_setup(
             &permission_profile,
             &sandbox_policy_cwd,
             /*apply_landlock_fs*/ false,
+            restricted_filesystem,
             managed_network.as_ref(),
             proxy_routing_active,
         ) {
@@ -331,14 +341,12 @@ pub(crate) fn run_main_with_target_setup(
         }
     }
 
-    if file_system_sandbox_policy.has_full_disk_write_access()
-        && !allow_network_for_proxy
-        && target_setup_fd.is_none()
-    {
+    if !restricted_filesystem && !allow_network_for_proxy && target_setup_fd.is_none() {
         if let Err(e) = apply_permission_profile_to_current_thread(
             &permission_profile,
             &sandbox_policy_cwd,
             /*apply_landlock_fs*/ false,
+            restricted_filesystem,
             managed_network.as_ref(),
             /*proxy_routing_active*/ false,
         ) {
@@ -358,9 +366,6 @@ pub(crate) fn run_main_with_target_setup(
         } else {
             (None, Vec::new())
         };
-        let restricted_filesystem = !file_system_sandbox_policy.has_full_disk_write_access()
-            || !ceiling_deny.is_empty()
-            || !deny_write.is_empty();
         let options = BwrapOptions {
             ceiling_deny: &ceiling_deny,
             deny_write: &deny_write,
@@ -397,6 +402,9 @@ pub(crate) fn run_main_with_target_setup(
             proxy_route_spec,
             command,
         });
+        if filesystem_ceiling_active {
+            inner.insert(1, "--filesystem-ceiling-active".to_string());
+        }
         if let Some(fd) = target_setup_fd {
             inner.splice(1..1, ["--target-setup-fd".to_string(), fd.to_string()]);
         }
@@ -415,6 +423,7 @@ pub(crate) fn run_main_with_target_setup(
         &permission_profile,
         &sandbox_policy_cwd,
         /*apply_landlock_fs*/ true,
+        restricted_filesystem,
         managed_network.as_ref(),
         /*proxy_routing_active*/ false,
     ) {

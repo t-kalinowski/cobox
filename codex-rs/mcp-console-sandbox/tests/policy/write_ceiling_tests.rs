@@ -2,6 +2,36 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn write_ceiling_installs_the_filesystem_socket_filter_with_open_networking() {
+    let dir = tempfile::tempdir().unwrap();
+    let protected = dir.path().join("record");
+    std::fs::write(&protected, "fixture").unwrap();
+    let mut value = request(&[
+        "/usr/bin/awk",
+        "$1 == \"Seccomp_filters:\" {print $2}",
+        "/proc/self/status",
+    ]);
+    value["network"] = json!("enabled");
+    let count = |value: &Value| {
+        let output = run(frame(value), &[]);
+        assert!(output.status.success(), "{output:?}");
+        std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .unwrap()
+    };
+
+    let read_only = count(&value);
+    value["filesystem"] = json!({"kind":"unrestricted"});
+    let unrestricted = count(&value);
+    assert_eq!(read_only, unrestricted + 1);
+
+    value["permission_ceiling"] = json!({"filesystem":{"deny_write":[protected]}});
+    assert_eq!(count(&value), read_only);
+}
+
+#[test]
 fn write_ceiling_retains_the_directory_containing_a_protected_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

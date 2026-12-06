@@ -46,6 +46,7 @@ pub(crate) fn apply_permission_profile_to_current_thread(
     permission_profile: &PermissionProfile,
     cwd: &Path,
     apply_landlock_fs: bool,
+    restricted_filesystem: bool,
     managed_network: Option<&ManagedNetworkSandboxContext>,
     proxy_routing_active: bool,
 ) -> Result<()> {
@@ -61,8 +62,7 @@ pub(crate) fn apply_permission_profile_to_current_thread(
         // In WSL2 they also allow Windows process launch through an alias of
         // the interop socket, even when /run/WSL is masked. Keep ordinary
         // network access while denying that host bridge.
-        (!file_system_sandbox_policy.has_full_disk_write_access())
-            .then_some(NetworkSeccompMode::VmSocketRestricted)
+        restricted_filesystem.then_some(NetworkSeccompMode::VmSocketRestricted)
     });
 
     // `PR_SET_NO_NEW_PRIVS` is required for seccomp, but it also prevents
