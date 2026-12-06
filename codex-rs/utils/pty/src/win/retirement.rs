@@ -99,8 +99,25 @@ fn active_processes(job: &JobObject) -> Result<u32> {
     Ok(accounting.ActiveProcesses)
 }
 
-/// Terminates a workload and confirms its Job is empty before returning success.
-pub fn retire_job(job: &JobObject) -> Result<()> {
+/// Receipt that Job accounting reached zero even if retirement had already failed.
+#[derive(Debug)]
+pub struct ConfirmedJobRetirement {
+    failure: Option<anyhow::Error>,
+}
+
+impl ConfirmedJobRetirement {
+    /// A failed retirement or missing command status produces launcher failure.
+    pub fn exit_code(self, command_status: Option<i32>) -> i32 {
+        if let Some(error) = self.failure {
+            log::error!("Windows Job became empty after retirement failed: {error}");
+            return 125;
+        }
+        command_status.unwrap_or(125)
+    }
+}
+
+/// Terminates the workload. Only an observed empty Job returns a receipt.
+pub fn retire_job(job: &JobObject) -> Result<ConfirmedJobRetirement> {
     let guarded = job.guarded_retirement.as_ref();
     let ordinary_port;
     let (port, mut failure) = match guarded {
@@ -118,7 +135,7 @@ pub fn retire_job(job: &JobObject) -> Result<()> {
     let mut timed_out = false;
     loop {
         match active_processes(job) {
-            Ok(0) => return failure.map_or(Ok(()), Err),
+            Ok(0) => return Ok(ConfirmedJobRetirement { failure }),
             Ok(_) => {}
             Err(error) if guarded.is_some() => {
                 failure.get_or_insert(error);

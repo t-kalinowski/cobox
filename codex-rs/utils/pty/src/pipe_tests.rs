@@ -118,6 +118,60 @@ async fn supervised_job_retires_members_and_preserves_receipt_presence() -> Resu
     Ok(())
 }
 
+#[tokio::test]
+async fn late_job_retirement_preserves_its_empty_receipt() -> Result<()> {
+    use std::io::BufRead;
+    use std::io::Write;
+    const CHILD: &str = "PTY_TEST_PASSIVE_JOB_OBSERVER";
+    if std::env::var_os(CHILD).is_some() {
+        // An ordinary Job preserving its children lets this fixture observe a
+        // voluntary exit without racing Windows' forced process termination.
+        let mut job = crate::JobObject::create()?;
+        job.preserve_descendants()?;
+        job.retain_filesystem_pins(vec![tempfile::tempfile()?.into()])?;
+        let mut command = tokio::process::Command::new("cmd.exe");
+        command
+            .args(["/d", "/q", "/c", "set /p finish="])
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::null());
+        let mut child = job.spawn_contained(&mut command)?;
+        let receipt = crate::retire_job(&job);
+        let status = child.wait().await?.code();
+        assert_eq!(status, Some(0));
+        std::process::exit(receipt?.exit_code(status));
+    }
+
+    let mut observer = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "pipe::tests::late_job_retirement_preserves_its_empty_receipt",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr = std::io::BufReader::new(observer.stderr.take().unwrap());
+    let mut deadline = String::new();
+    stderr.read_line(&mut deadline)?;
+    let mut input = observer.stdin.take().unwrap();
+    writeln!(input, "done")?;
+    drop(input);
+    let output = observer.wait_with_output()?;
+    assert_eq!(
+        deadline.trim_end(),
+        "Windows Job retirement was not confirmed within five seconds; retaining filesystem permission ceiling pins until the Job is empty"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(125),
+        "{:?}",
+        stderr.lines().collect::<std::io::Result<Vec<_>>>()?
+    );
+    Ok(())
+}
+
 #[test]
 fn process_fallback_interrupt_terminates_root() -> anyhow::Result<()> {
     let mut child = std::process::Command::new("ping.exe")
