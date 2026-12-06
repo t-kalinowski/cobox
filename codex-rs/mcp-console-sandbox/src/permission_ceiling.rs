@@ -36,7 +36,6 @@ struct FileSystemCeiling {
 
 #[derive(Default)]
 pub struct ResolvedFilesystemCeiling {
-    #[cfg(target_os = "macos")]
     pub deny: Vec<AbsolutePathBuf>,
     pub deny_write: Vec<AbsolutePathBuf>,
 }
@@ -212,12 +211,9 @@ impl PermissionCeiling {
                         )),
             "cannot enforce the filesystem permission ceiling with the minimal platform-default grant"
         );
-        let denied = resolve_ceiling_paths("filesystem.deny", &self.filesystem.deny, path_aliases)?;
-        let write_denied = resolve_ceiling_paths(
-            "filesystem.deny_write",
-            &self.filesystem.deny_write,
-            write_path_aliases,
-        )?;
+        let denied = resolve_ceiling_paths("filesystem.deny", &self.filesystem.deny)?;
+        let write_denied =
+            resolve_ceiling_paths("filesystem.deny_write", &self.filesystem.deny_write)?;
         if let Some(storage) = private_storage {
             let storage = AbsolutePathBuf::from_absolute_path_checked(storage)?;
             ensure!(
@@ -290,8 +286,7 @@ impl PermissionCeiling {
                         // Deny at the same specificity removes its read grant.
                         ensure!(
                             covered(&resolved),
-                            "cannot enforce a filesystem permission ceiling across a read-only alias to a target outside the ceiling: {}",
-                            native.display()
+                            "cannot enforce a filesystem permission ceiling across a read-only alias to a target outside the ceiling"
                         );
                         entries.push(FileSystemSandboxEntry::new(
                             native.clone().into(),
@@ -331,23 +326,15 @@ impl PermissionCeiling {
             }
             filesystem.entries = entries;
         }
-        Ok(ResolvedFilesystemCeiling {
-            #[cfg(target_os = "macos")]
-            deny,
-            deny_write,
-        })
+        Ok(ResolvedFilesystemCeiling { deny, deny_write })
     }
 }
 
-fn resolve_ceiling_paths(
-    field: &str,
-    values: &[String],
-    aliases: fn(&AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>>,
-) -> Result<Vec<AbsolutePathBuf>> {
+fn resolve_ceiling_paths(field: &str, values: &[String]) -> Result<Vec<AbsolutePathBuf>> {
     let mut paths = Vec::new();
     for (index, value) in values.iter().enumerate() {
         let path = literal_absolute_path(field, index, value)?;
-        paths.extend(aliases(&path).with_context(|| format!("resolve {field}[{index}]"))?);
+        paths.extend(path_aliases(&path).with_context(|| format!("resolve {field}[{index}]"))?);
     }
     Ok(paths)
 }
@@ -442,6 +429,7 @@ fn overlaps(left: &AbsolutePathBuf, right: &AbsolutePathBuf) -> bool {
     contains(left, right) || contains(right, left)
 }
 
+#[cfg(windows)]
 fn path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
     let resolved = resolve_existing_prefix(path, /*links*/ 0)?;
     Ok(if &resolved == path {
@@ -451,15 +439,10 @@ fn path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
     })
 }
 
-#[cfg(windows)]
-fn write_path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
-    path_aliases(path).map_err(|_| anyhow::anyhow!("cannot resolve the native filesystem aliases"))
-}
-
 // Include every intermediate link name so the native backend can protect or
 // reject each mutable component, including when the final leaf is absent.
 #[cfg(unix)]
-fn write_path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
+fn path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
     let mut paths = Vec::new();
     let mut current = path.clone();
     'resolve: loop {
@@ -472,26 +455,16 @@ fn write_path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
                 Ok(target) => target,
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) => return Err(error).context("resolve filesystem.deny_write link"),
+                Err(error) => return Err(path_resolution_error(error)),
             };
-            // A leading '..' is relative to the already resolved parent. An
-            // embedded '..' may follow another link inside the target, making
-            // lexical normalization ambiguous.
-            ensure!(
-                !target
-                    .components()
-                    .skip_while(|part| !matches!(part, Component::Normal(_)))
-                    .any(|part| part == Component::ParentDir),
-                "a symbolic link target contains an embedded parent component"
-            );
+            validate_link_target(&target)?;
             let parent = component.parent().context("symbolic link has no parent")?;
             let suffix = current.as_path().strip_prefix(&component)?;
             current = AbsolutePathBuf::from_absolute_path_checked(parent.join(target).join(suffix))
                 .map_err(|_| anyhow::anyhow!("invalid native symbolic link target"))?;
             continue 'resolve;
         }
-        let canonical = resolve_existing_prefix(&current, /*links*/ 0)
-            .map_err(|_| anyhow::anyhow!("cannot resolve the native filesystem path"))?;
+        let canonical = resolve_existing_prefix(&current, /*links*/ 0)?;
         if !paths.contains(&canonical) {
             paths.push(canonical);
         }
@@ -499,22 +472,54 @@ fn write_path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
     }
 }
 
+fn validate_link_target(target: &Path) -> Result<()> {
+    // A leading '..' is relative to the already resolved parent. An embedded
+    // '..' may follow another link within the target.
+    ensure!(
+        !target
+            .components()
+            .skip_while(|part| !matches!(part, Component::Normal(_)))
+            .any(|part| part == Component::ParentDir),
+        "a symbolic link target contains an embedded parent component"
+    );
+    Ok(())
+}
+
+// These errors can reach the caller through the runner's stderr. Only the
+// owning ceiling field and index may identify the failing input.
+fn path_resolution_error(error: std::io::Error) -> anyhow::Error {
+    match error.kind() {
+        std::io::ErrorKind::NotADirectory => anyhow::anyhow!("a path component is not a directory"),
+        kind => anyhow::anyhow!("cannot resolve the native filesystem path ({kind})"),
+    }
+}
+
 /// Resolve existing aliases even when the final components are absent. A
 /// dangling symlink still contributes its target plus the absent suffix.
 fn resolve_existing_prefix(path: &AbsolutePathBuf, links: usize) -> Result<AbsolutePathBuf> {
-    ensure!(
-        links < 40,
-        "too many symbolic links in a filesystem permission ceiling path: {}",
-        path.display()
-    );
+    ensure!(links < 40, "too many symbolic links");
     for ancestor in path.as_path().ancestors() {
         let suffix = path.as_path().strip_prefix(ancestor)?;
-        match AbsolutePathBuf::from_absolute_path_checked(ancestor)?.canonicalize() {
-            Ok(base) => return Ok(base.join(suffix)),
+        match AbsolutePathBuf::from_absolute_path_checked(ancestor)
+            .map_err(path_resolution_error)?
+            .canonicalize()
+        {
+            Ok(base) => {
+                if !suffix.as_os_str().is_empty() {
+                    ensure!(
+                        std::fs::metadata(base.as_path())
+                            .map_err(path_resolution_error)?
+                            .is_dir(),
+                        "a path component is not a directory"
+                    );
+                }
+                return Ok(base.join(suffix));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match std::fs::symlink_metadata(ancestor) {
                     Ok(metadata) if metadata.file_type().is_symlink() => {
-                        let target = std::fs::read_link(ancestor)?;
+                        let target = std::fs::read_link(ancestor).map_err(path_resolution_error)?;
+                        validate_link_target(&target)?;
                         let parent = ancestor.parent().context("symbolic link has no parent")?;
                         let expanded: PathBuf = if target.is_absolute() {
                             target
@@ -522,30 +527,18 @@ fn resolve_existing_prefix(path: &AbsolutePathBuf, links: usize) -> Result<Absol
                             parent.join(target)
                         };
                         return resolve_existing_prefix(
-                            &AbsolutePathBuf::from_absolute_path_checked(expanded.join(suffix))?,
+                            &AbsolutePathBuf::from_absolute_path_checked(expanded.join(suffix))
+                                .map_err(path_resolution_error)?,
                             links + 1,
                         );
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(error)
-                            .context("inspect filesystem permission ceiling path alias");
-                    }
+                    Err(error) => return Err(path_resolution_error(error)),
                 }
             }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "resolve filesystem permission ceiling path {}",
-                        path.display()
-                    )
-                });
-            }
+            Err(error) => return Err(path_resolution_error(error)),
         }
     }
-    anyhow::bail!(
-        "cannot resolve filesystem permission ceiling path {}",
-        path.display()
-    )
+    anyhow::bail!("the filesystem path has no existing ancestor")
 }

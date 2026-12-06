@@ -164,6 +164,38 @@ fn private_storage_cannot_reopen_a_denied_path() {
 }
 
 #[test]
+fn filesystem_ceiling_resolution_errors_identify_the_rule_without_disclosing_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let file = root.join("private-fixture-file");
+    let ambiguous = root.join("private-fixture-link");
+    std::fs::write(&file, "fixture").unwrap();
+    std::fs::create_dir(root.join("existing")).unwrap();
+    std::os::unix::fs::symlink("existing/../absent", &ambiguous).unwrap();
+    for (path, reason) in [
+        (file.join("child"), "a path component is not a directory"),
+        (
+            ambiguous.join("child"),
+            "a symbolic link target contains an embedded parent component",
+        ),
+    ] {
+        for field in ["deny", "deny_write"] {
+            let mut value = request(&["/bin/echo", "launched"]);
+            value["network"] = json!("enabled");
+            value["permission_ceiling"] = json!({"filesystem":{field:[root.join("other"), path]}});
+            let output = run(frame(&value), &[]);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                stderr,
+                format!("mcp-console-sandbox: resolve filesystem.{field}[1]: {reason}\n")
+            );
+        }
+    }
+}
+
+#[test]
 fn write_ceiling_diagnostics_identify_the_rule_without_disclosing_its_path() {
     let mut value = request(&["/bin/echo", "launched"]);
     value["permission_ceiling"] =
