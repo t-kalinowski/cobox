@@ -98,6 +98,10 @@ in either list, including links with missing targets. A link target can start wi
 rejects a parent component after a named component within the same link target.
 Path resolution errors identify the field and list index without printing the path.
 On Linux, both lists retain existing writable directory ancestors through launch.
+For a full denial under a writable bind, Linux masks the first missing
+component with an unreadable placeholder. A missing name on a live read-only
+bind, a missing device name without a supporting mount, and a dangling link
+selected for masking are setup errors.
 Neither list can cover `/proc`, any path beneath it, or the filesystem root.
 Paths overlapping `/dev` cannot carry a write ceiling. A full deny beneath a
 direct child of `/dev` requires an ordinary writable mount of `/dev` or that

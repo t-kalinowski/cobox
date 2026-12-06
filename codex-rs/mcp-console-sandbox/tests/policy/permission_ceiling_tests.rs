@@ -825,7 +825,10 @@ fn literal_tilde_directory_in_ceiling_preserves_access_to_home() {
     value["filesystem"]["entries"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"path":{"type":"path","path":alias},"access":"read"}));
+        .extend([
+            json!({"path":{"type":"path","path":alias},"access":"read"}),
+            json!({"path":{"type":"path","path":physical},"access":"write"}),
+        ]);
     value["permission_ceiling"] = json!({"filesystem":{"deny":[literal]}});
     let output = run(frame(&value), &[]);
     assert!(
