@@ -50,17 +50,34 @@ async fn supervised_job_retires_members_and_preserves_receipt_presence() -> Resu
     let root = tempfile::tempdir()?;
     let env = std::env::vars().collect();
     for observation_failure in [false, true] {
-        let job = Arc::new(crate::JobObject::create_without_breakaway()?);
+        let mut job = crate::JobObject::create_without_breakaway()?;
+        let pin = root.path().join("held-by-supervisor");
         if observation_failure {
             // A prior completion-port association makes retirement observation fail.
             crate::retire_job(&job)?;
+        } else {
+            use std::os::windows::fs::OpenOptionsExt;
+            let handle = std::fs::File::options()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .share_mode(0)
+                .open(&pin)?;
+            job.retain_filesystem_pins(vec![handle.into()])?;
         }
+        let job = Arc::new(job);
         let mut command = tokio::process::Command::new("cmd.exe");
         command
             .args(["/d", "/c", "set /p held="])
             .stdin(Stdio::piped());
         let mut held = job.spawn_contained(&mut command)?;
         let _stdin = held.stdin.take();
+        if !observation_failure {
+            assert_eq!(
+                std::fs::File::open(&pin).unwrap_err().raw_os_error(),
+                Some(32)
+            );
+        }
         let spawned = spawn_process_in_job(
             "cmd.exe",
             &["/d".into(), "/c".into(), "exit 125".into()],
@@ -93,6 +110,10 @@ async fn supervised_job_retires_members_and_preserves_receipt_presence() -> Resu
             "a supervised Windows Job can only launch one workload"
         );
         assert!(!root.path().join("marker").exists());
+        drop(spawned.session);
+        if !observation_failure {
+            std::fs::File::open(&pin)?;
+        }
     }
     Ok(())
 }

@@ -358,32 +358,79 @@ pub(super) fn run(environment: Option<HashMap<String, String>>) -> Result<i32> {
     // Serde errors can quote arbitrary payload values; do not print them to stderr.
     let command = crate::transport::decode(&mut env)
         .map_err(|_| anyhow::anyhow!("invalid MXC launcher request"))?;
+    ensure!(
+        command.supervised_filesystem.is_none() || environment.is_some(),
+        "prepared MXC filesystem grants require the supervising launcher"
+    );
     let env = environment.unwrap_or(env);
     // The transport itself proves this is an explicit child environment; it
     // may intentionally contain no variables once launcher state is removed.
     let command_cwd = std::env::current_dir()?;
-    let volumes = volume_roots(&command.sandbox_policy_cwd, &command_cwd)?;
+    let (request, handles) = prepare_request(&command, &command_cwd, env)?;
+    ensure!(
+        handles.is_empty(),
+        "Windows MXC requires a supervising Job to hold filesystem permission ceiling pins"
+    );
+    crate::native::launch(&request, command.ceiling_field())
+}
+
+/// Prepare the exact MXC filesystem grants before admitting the helper. The
+/// caller must retain the returned noninheritable handles through Job retirement.
+pub fn prepare_supervised_filesystem(
+    env: &mut HashMap<String, String>,
+    cwd: &Path,
+) -> Result<Vec<OwnedHandle>> {
+    let mut command = crate::transport::decode(env)
+        .map_err(|_| anyhow::anyhow!("invalid MXC launcher request"))?;
+    ensure!(
+        command.supervised_filesystem.is_none(),
+        "MXC filesystem grants have already been prepared"
+    );
+    let (request, handles) = prepare_request(&command, cwd, env.clone())?;
+    command.supervised_filesystem = Some(crate::SupervisedFilesystem {
+        readwrite_paths: request.policy.readwrite_paths,
+        readonly_paths: request.policy.readonly_paths,
+        denied_paths: request.policy.denied_paths,
+    });
+    crate::transport::encode(&command, env)?;
+    Ok(handles)
+}
+
+fn prepare_request(
+    command: &crate::MxcCommand,
+    cwd: &Path,
+    env: HashMap<String, String>,
+) -> Result<(wxc_common::models::ExecutionRequest, Vec<OwnedHandle>)> {
+    let (volumes, platform) = if command.supervised_filesystem.is_none() {
+        (
+            volume_roots(&command.sandbox_policy_cwd, cwd)?,
+            platform_read_roots()?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut request = crate::policy::build_request(
-        &command,
-        &command_cwd,
+        command,
+        cwd,
         env.into_iter()
             .map(|(key, value)| format!("{key}={value}"))
             .collect(),
         &volumes,
-        &platform_read_roots()?,
+        &platform,
     )?;
-    if command.deny.is_empty() && command.deny_write.is_empty() {
-        return crate::native::launch(&request, /*redact_paths*/ false);
+    let Some(field) = command.ceiling_field() else {
+        return Ok((request, Vec::new()));
+    };
+    if command.supervised_filesystem.is_some() {
+        return Ok((request, Vec::new()));
     }
-    let _protected_directories =
+    let handles =
         apply_filesystem_ceiling(&mut request.policy, &command.deny, &command.deny_write)?;
-    let redact_paths = !command.deny_write.is_empty();
-    if redact_paths {
-        request.policy = crate::policy::normalize_policy(request.policy).map_err(|_| {
-            anyhow::anyhow!("Windows MXC could not verify filesystem.deny_write path identities")
-        })?;
+    if !command.deny_write.is_empty() {
+        request.policy = crate::policy::normalize_policy(request.policy)
+            .map_err(|_| anyhow::anyhow!("Windows MXC could not verify {field} path identities"))?;
     }
-    crate::native::launch(&request, redact_paths)
+    Ok((request, handles))
 }
 
 pub(super) fn volume_roots(

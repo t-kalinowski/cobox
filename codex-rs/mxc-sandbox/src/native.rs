@@ -17,7 +17,7 @@ use wxc_common::sandbox_process::StdioMode;
 #[link(name = "advapi32")]
 unsafe extern "system" {}
 
-pub(super) fn launch(request: &ExecutionRequest, redact_paths: bool) -> Result<i32> {
+pub(super) fn launch(request: &ExecutionRequest, ceiling: Option<&'static str>) -> Result<i32> {
     ensure!(
         !request
             .policy
@@ -40,14 +40,14 @@ pub(super) fn launch(request: &ExecutionRequest, redact_paths: bool) -> Result<i
     let mut child = match BaseContainerRunner::new().spawn(request, &mut logger, StdioMode::Inherit)
     {
         Ok(child) => child,
-        Err(_) if redact_paths => {
-            bail!("Windows MXC could not spawn the command with filesystem.deny_write")
-        }
-        Err(error) => bail!("{}", error.error_message),
+        Err(error) => match ceiling {
+            Some(field) => bail!("Windows MXC could not spawn the command with {field}"),
+            None => bail!("{}", error.error_message),
+        },
     };
     match child.wait() {
-        Err(_) if redact_paths => {
-            bail!("waiting for the MXC command with filesystem.deny_write failed")
+        Err(_) if let Some(field) = ceiling => {
+            bail!("waiting for the MXC command with {field} failed")
         }
         result => result.context("waiting for the MXC command"),
     }

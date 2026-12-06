@@ -42,8 +42,20 @@ fn validate_managed_network(network: &ManagedNetworkSandboxContext) -> Result<()
     Ok(())
 }
 
+/// Filesystem lists resolved by the supervising runner before spawning its helper.
+/// The public launcher always constructs an unprepared command. Only the runner
+/// that owns the identity pins may supply these lists to its private relay.
+#[derive(Clone, Serialize, Deserialize)]
+struct SupervisedFilesystem {
+    readwrite_paths: Vec<String>,
+    readonly_paths: Vec<String>,
+    denied_paths: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct MxcCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supervised_filesystem: Option<SupervisedFilesystem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deny: Vec<AbsolutePathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -55,6 +67,21 @@ struct MxcCommand {
     #[serde(default)]
     default_child_env: bool,
 }
+
+#[cfg(any(windows, test))]
+impl MxcCommand {
+    fn ceiling_field(&self) -> Option<&'static str> {
+        match (self.deny.is_empty(), self.deny_write.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some("filesystem.deny"),
+            (true, false) => Some("filesystem.deny_write"),
+            (false, false) => Some("the filesystem permission ceiling"),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows::prepare_supervised_filesystem;
 
 /// Inputs used to build an MXC helper invocation.
 #[derive(Debug)]
@@ -88,6 +115,7 @@ pub fn create_command_args(args: CreateMxcCommandArgsParams<'_>) -> Result<Vec<S
     }
     transport::encode(
         &MxcCommand {
+            supervised_filesystem: None,
             permissions: permission_profile.clone(),
             deny: deny.to_vec(),
             deny_write: deny_write.to_vec(),

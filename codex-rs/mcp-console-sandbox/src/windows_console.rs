@@ -129,7 +129,7 @@ pub(crate) fn run() -> Result<i32> {
         storage.as_ref().map(tempfile::TempDir::path),
     )?;
     let profile = PermissionProfile::from_runtime_permissions(&filesystem, network);
-    let job = Arc::new(codex_utils_pty::JobObject::create_without_breakaway()?);
+    let mut job = codex_utils_pty::JobObject::create_without_breakaway()?;
     let mut retained_storage = None;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -150,6 +150,7 @@ pub(crate) fn run() -> Result<i32> {
             });
             let target_environment =
                 crate::windows_target::encode(request.command, request.environment)?;
+            let filesystem_ceiling = !ceiling.deny.is_empty() || !ceiling.deny_write.is_empty();
             let manager = SandboxManager::default()
                 .with_windows_filesystem_ceiling(ceiling.deny, ceiling.deny_write);
             let mut prepared = manager.transform(SandboxTransformRequest {
@@ -171,6 +172,13 @@ pub(crate) fn run() -> Result<i32> {
                 use_legacy_landlock: false,
                 windows_sandbox_level: WindowsSandboxLevel::Disabled,
             })?;
+            if filesystem_ceiling {
+                let pins = codex_sandboxing::prepare_windows_mxc_filesystem(
+                    &mut prepared.env,
+                    request.cwd.as_path(),
+                )?;
+                job.retain_filesystem_pins(pins)?;
+            }
             let mut helper_environment = crate::windows_target::helper_environment();
             helper_environment.extend(prepared.env);
             prepared.env = helper_environment;
@@ -181,14 +189,21 @@ pub(crate) fn run() -> Result<i32> {
                 .command
                 .split_first()
                 .context("missing MXC command")?;
+            let job = Arc::new(job);
             let spawned = codex_utils_pty::pipe::spawn_process_in_job(
                 program,
                 args,
                 request.cwd.as_path(),
                 &prepared.env,
-                job,
+                Arc::clone(&job),
             )
-            .await?;
+            .await
+            .or_else(|error| {
+                if filesystem_ceiling {
+                    codex_utils_pty::retire_job(&job)?;
+                }
+                Err(error)
+            })?;
             // The bridge owns I/O and waits for the backend's confirmed Job retirement.
             let cancellation = async move {
                 parent.exited().await;
