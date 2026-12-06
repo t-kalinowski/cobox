@@ -93,14 +93,16 @@ grants retain the native setup behavior described below.
 A required private-storage tree overlapping either list is a setup error.
 
 On macOS, Seatbelt applies both lists after application extensions and protects
-the path components that name each restricted subtree. Unix resolves each link
+the path components that name each restricted subtree. Both lists also apply the
+process-wide Seatbelt restriction on compression and extent transfer through file descriptors.
+Unix resolves each link
 in either list, including links with missing targets. A link target can start with `..`. The runner
 rejects a parent component after a named component within the same link target.
 Path resolution errors identify the field and list index without printing the path.
 On Linux, both lists retain existing writable directory ancestors through launch.
 For a full denial under a writable bind, Linux masks the first missing
 component with an unreadable placeholder. Concurrent launches share that
-temporary file until the last one exits. A scoped filesystem with either
+temporary file until the last one exits, even when their launcher temp directories differ. A scoped filesystem with either
 ceiling finishes its private root read-only. Its writable bind mounts retain
 their ordinary permissions. A missing name on a live read-only host bind, a missing device name without a supporting mount, and a dangling link
 selected for masking are setup errors.

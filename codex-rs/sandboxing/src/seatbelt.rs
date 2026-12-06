@@ -875,11 +875,22 @@ pub fn create_seatbelt_command_args(
     .map_err(|err| err.to_string())
 }
 
+// Seatbelt file-write rules do not cover these descriptor operations.
+const RESTRICT_DESCRIPTOR_WRITES: &str = "(deny system-fcntl (fcntl-command 80 110))";
+
 /// A native Seatbelt profile, separated from the sandbox-exec CLI encoding.
 /// Callers applying it in a native execution stage must retain all parameters.
 pub struct SeatbeltProfile {
     pub policy: String,
     pub parameters: Vec<(String, PathBuf)>,
+}
+
+impl SeatbeltProfile {
+    /// Apply after trusted extensions when the final policy restricts filesystem writes.
+    pub fn restrict_descriptor_writes(&mut self) {
+        self.policy.push('\n');
+        self.policy.push_str(RESTRICT_DESCRIPTOR_WRITES);
+    }
 }
 
 /// Prepare the ordinary process profile for an in-process native launcher.
@@ -1117,7 +1128,7 @@ fn build_seatbelt_profile(
     // file-write* and file-ioctl. Even deny-default needs this explicit deny.
     // F_MAKECOMPRESSED = 80, F_TRANSFEREXTENTS = 110.
     if !file_system_sandbox_policy.has_full_disk_write_access() {
-        policy_sections.push("(deny system-fcntl (fcntl-command 80 110))".to_string());
+        policy_sections.push(RESTRICT_DESCRIPTOR_WRITES.to_string());
     }
 
     let full_policy = policy_sections.join("\n");

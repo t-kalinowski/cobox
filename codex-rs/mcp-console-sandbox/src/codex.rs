@@ -255,6 +255,9 @@ pub async fn prepare(
                 ));
             }
         }
+        if !filesystem_ceiling.deny.is_empty() || !filesystem_ceiling.deny_write.is_empty() {
+            profile.restrict_descriptor_writes();
+        }
         setup.seatbelt = Some(crate::native::Seatbelt {
             policy: profile.policy,
             parameters: profile
