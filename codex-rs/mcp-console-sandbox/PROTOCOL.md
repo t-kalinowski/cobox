@@ -105,7 +105,9 @@ child. Linux also rejects write ceilings that cross writable symbolic links or
 use the WSLg distro alias.
 On Windows, MXC holds existing writable ancestor directories in place for both
 lists until the workload retires. This also prevents other processes from
-renaming them. A full deny through a junction holds the junction in place and
+renaming them. If a writable ancestor needs to be pinned, its drive must refer
+directly to a local disk volume. UNC shares and mapped network drives cannot
+provide this pin. A full deny through a junction holds the junction in place and
 requires a deny that covers its direct target. MXC rejects write ceilings that
 cross a reparse point. Either list rejects a missing writable intermediate
 directory. A missing leaf in an existing writable directory stays denied for
@@ -116,9 +118,11 @@ the ordinary proxy policy and the filter. Within the filter, an omitted or null
 `allow_only` adds no restriction, an empty list blocks every destination, and a matching
 `deny` always wins. The proxy uses its ordinary hostname pattern syntax for
 both lists.
-Exact IPv6 literals match by address. A scoped rule also matches the interface
-identifier, including its case. An unscoped rule matches that address on any
-interface. In a bracketed URI host, `%25` encodes the zone delimiter.
+The policy matcher compares IPv6 literals by address. For a scoped pattern it
+also compares the interface identifier, including its case. An unscoped rule
+matches that address on any interface. The pattern parser accepts `%25` as the
+zone delimiter inside brackets. HTTP and CONNECT transport do not support
+destination addresses with a zone identifier.
 
 On Linux and macOS, send a managed proxy when filtering an enabled network.
 Disable upstream proxy routing and host Unix-socket grants on that proxy.
