@@ -380,13 +380,18 @@ fn project_ceiling_paths(
             }
         }
     }
+    projected.extend(paths);
+    // Sort each subtree immediately after its root. Once a root is retained,
+    // only that last root can cover the next candidate.
+    #[cfg(not(windows))]
+    projected.sort_unstable_by(|a, b| a.as_path().cmp(b.as_path()));
+    #[cfg(windows)]
+    projected.sort_unstable_by(|a, b| compare_ordinal(&subtree_key(a), &subtree_key(b)));
     let mut minimal = Vec::new();
-    for path in paths.into_iter().chain(projected) {
-        if minimal.iter().any(|parent| contains(parent, &path)) {
-            continue;
+    for path in projected {
+        if !minimal.last().is_some_and(|parent| contains(parent, &path)) {
+            minimal.push(path);
         }
-        minimal.retain(|child| !contains(&path, child));
-        minimal.push(path);
     }
     Ok(minimal)
 }
@@ -420,37 +425,47 @@ fn literal_absolute_path(field: &str, index: usize, value: &str) -> Result<Absol
 
 #[cfg(not(windows))]
 fn contains(parent: &AbsolutePathBuf, path: &AbsolutePathBuf) -> bool {
-    PathUri::from(path.clone()).starts_with(&PathUri::from(parent.clone()))
+    path.as_path().starts_with(parent.as_path())
 }
 
 #[cfg(windows)]
-fn contains(parent: &AbsolutePathBuf, path: &AbsolutePathBuf) -> bool {
+fn subtree_key(path: &AbsolutePathBuf) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    // Include the separator so a sibling like "data-archive" cannot sort
+    // between "data" and its children. Drive roots already end in a separator.
+    let mut key: Vec<_> = path.as_path().as_os_str().encode_wide().collect();
+    if !key.ends_with(&[u16::from(b'\\')]) {
+        key.push(u16::from(b'\\'));
+    }
+    key
+}
+
+#[cfg(windows)]
+fn compare_ordinal(left: &[u16], right: &[u16]) -> std::cmp::Ordering {
     use windows_sys::Win32::Foundation::TRUE;
     use windows_sys::Win32::Globalization::CSTR_EQUAL;
     use windows_sys::Win32::Globalization::CompareStringOrdinal;
 
-    // Match Windows' native case folding, including missing Unicode path tails.
-    // Existing prefixes have already had 8.3 and reparse aliases resolved.
-    let parent: Vec<u16> = parent.as_path().as_os_str().encode_wide().collect();
-    let path: Vec<u16> = path.as_path().as_os_str().encode_wide().collect();
-    path.len() >= parent.len()
-        && unsafe {
-            CompareStringOrdinal(
-                parent.as_ptr(),
-                parent.len() as i32,
-                path.as_ptr(),
-                parent.len() as i32,
-                TRUE,
-            )
-        } == CSTR_EQUAL
-        && (path.len() == parent.len()
-            || parent
-                .last()
-                .is_some_and(|c| *c == u16::from(b'\\') || *c == u16::from(b'/'))
-            || path
-                .get(parent.len())
-                .is_some_and(|c| *c == u16::from(b'\\') || *c == u16::from(b'/')))
+    // The native API case-folds Unicode, including absent path components.
+    let order = unsafe {
+        CompareStringOrdinal(
+            left.as_ptr(),
+            left.len() as i32,
+            right.as_ptr(),
+            right.len() as i32,
+            TRUE,
+        )
+    };
+    assert_ne!(order, 0, "could not compare native filesystem paths");
+    order.cmp(&CSTR_EQUAL)
+}
+
+#[cfg(windows)]
+fn contains(parent: &AbsolutePathBuf, path: &AbsolutePathBuf) -> bool {
+    let parent = subtree_key(parent);
+    subtree_key(path)
+        .get(..parent.len())
+        .is_some_and(|prefix| compare_ordinal(prefix, &parent).is_eq())
 }
 
 fn overlaps(left: &AbsolutePathBuf, right: &AbsolutePathBuf) -> bool {
