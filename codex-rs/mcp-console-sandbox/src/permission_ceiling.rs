@@ -314,8 +314,9 @@ impl PermissionCeiling {
                 entries.push(concrete);
             }
         }
-        let deny = project_ceiling_paths(denied, &grant_aliases)?;
-        let mut deny_write = project_ceiling_paths(write_denied, &grant_aliases)?;
+        let deny = project_ceiling_paths("filesystem.deny", denied, &grant_aliases)?;
+        let mut deny_write =
+            project_ceiling_paths("filesystem.deny_write", write_denied, &grant_aliases)?;
         deny_write.retain(|path| !deny.iter().any(|full| contains(full, path)));
         if !deny.is_empty() {
             for path in &deny {
@@ -342,6 +343,7 @@ fn resolve_ceiling_paths(field: &str, values: &[String]) -> Result<Vec<AbsoluteP
 // Native mounts may rebind an alias's target after an earlier restriction.
 // Give each retained grant the corresponding restriction in its own namespace.
 fn project_ceiling_paths(
+    field: &str,
     paths: Vec<AbsolutePathBuf>,
     grant_aliases: &[(AbsolutePathBuf, AbsolutePathBuf)],
 ) -> Result<Vec<AbsolutePathBuf>> {
@@ -355,7 +357,13 @@ fn project_ceiling_paths(
                     .components()
                     .skip(resolved.as_path().components().count())
                     .collect();
-                projected.push(join_literal_suffix(logical, &suffix)?);
+                // A retained grant can traverse more than one link. Validate each
+                // intermediate spelling just as for a path named in the ceiling.
+                let alias = join_literal_suffix(logical, &suffix)?;
+                projected.extend(
+                    path_aliases(&alias)
+                        .with_context(|| format!("resolve {field} at an ordinary grant alias"))?,
+                );
             }
         }
     }

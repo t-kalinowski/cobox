@@ -32,6 +32,31 @@ fn write_ceiling_installs_the_filesystem_socket_filter_with_open_networking() {
 }
 
 #[test]
+fn write_ceiling_validates_intermediate_links_of_a_projected_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("source");
+    let alias = root.join("grant");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(root.join("detour")).unwrap();
+    std::os::unix::fs::symlink("detour/../source", root.join("intermediate")).unwrap();
+    std::os::unix::fs::symlink("intermediate", &alias).unwrap();
+    let mut value = request(&["/bin/true"]);
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":alias},"access":"write"}));
+    value["permission_ceiling"] = json!({"filesystem":{"deny_write":[source.join("record")]}});
+    let output = run(frame(&value), &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "mcp-console-sandbox: resolve filesystem.deny_write at an ordinary grant alias: a symbolic link target contains an embedded parent component\n"
+    );
+}
+
+#[test]
 fn write_ceiling_retains_the_directory_containing_a_protected_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
