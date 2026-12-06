@@ -109,7 +109,9 @@ child. Linux also rejects write ceilings that cross writable symbolic links or
 use the WSLg distro alias.
 On Windows, MXC holds existing writable ancestor directories in place for both
 lists until the workload retires. This also prevents other processes from
-renaming them. If a writable ancestor needs to be pinned, its drive must refer
+renaming them. A pinned directory without a pinned child holds a temporary
+guard file until retirement. This keeps the directory nonempty so it cannot
+become a reparse point. If a writable ancestor needs to be pinned, its drive must refer
 directly to a local disk volume. UNC shares and mapped network drives cannot
 provide this pin. A full deny through a junction holds the junction in place and
 requires a deny that covers its direct target. MXC rejects write ceilings that

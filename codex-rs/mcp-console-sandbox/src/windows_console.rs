@@ -59,7 +59,7 @@ pub(crate) fn run() -> Result<i32> {
         request.lifecycle.cleanup_timeout_ms.is_none(),
         "cleanup_timeout_ms is not configurable on Windows"
     );
-    let (mut filesystem, network) = crate::profiles::resolve(&request)?;
+    let (filesystem, network) = crate::profiles::resolve(&request)?;
     request
         .permission_ceiling
         .validate_unused_proxy(network, &mut request.proxy)?;
@@ -92,6 +92,7 @@ pub(crate) fn run() -> Result<i32> {
             std::env::remove_var(name);
         }
     }
+    let mut filesystem = permissions.file_system_sandbox_policy();
     let mut storage = request
         .lifecycle
         .private_tmp
@@ -127,8 +128,7 @@ pub(crate) fn run() -> Result<i32> {
         &workspace,
         storage.as_ref().map(tempfile::TempDir::path),
     )?;
-    let profile = PermissionProfile::from_runtime_permissions(&filesystem, network)
-        .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&workspace));
+    let profile = PermissionProfile::from_runtime_permissions(&filesystem, network);
     let job = Arc::new(codex_utils_pty::JobObject::create_without_breakaway()?);
     let mut retained_storage = None;
     let result = tokio::runtime::Builder::new_current_thread()

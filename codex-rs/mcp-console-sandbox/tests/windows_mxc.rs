@@ -149,6 +149,89 @@ Write-Output 'access checked'
 }
 
 #[test]
+fn project_root_grants_are_materialized_before_the_ceiling() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir(&workspace)?;
+    std::fs::write(directory.path().join("ordinary-file"), "fixture")?;
+    let mut policy = json!({"filesystem":{"kind":"restricted","entries":[
+        {"path":{"type":"special","value":{"kind":"root"}},"access":"read"},
+        {"path":{"type":"special","value":{"kind":"project_roots","subpath":"../ordinary-file/unused"}},"access":"write"}
+    ]},"network":"restricted"});
+    for capped in [false, true] {
+        if capped {
+            policy["permission_ceiling"] =
+                json!({"filesystem":{"deny":[workspace.join("private")]}});
+        }
+        let output = console(policy.clone())?
+            .current_dir(&workspace)
+            .arg("echo ready")
+            .output()?;
+        assert_eq!(
+            (output.status.code(), output.stdout, output.stderr),
+            (Some(0), b"ready\r\n".to_vec(), vec![])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_write_grant_retains_a_literal_tilde_directory() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let name = root.file_name().unwrap();
+    let grant = root.join("~").join(name);
+    let home = codex_utils_absolute_path::AbsolutePathBufGuard::home_directory().unwrap();
+    let mut policy = json!({"filesystem":{"kind":"restricted","entries":[
+        {"path":{"type":"special","value":{"kind":"root"}},"access":"read"},
+        {"path":{"type":"path","path":root},"access":"write"},
+        {"path":{"type":"path","path":grant},"access":"write"}
+    ]},"network":"restricted"});
+    for capped in [false, true] {
+        if capped {
+            policy["permission_ceiling"] = json!({"filesystem":{"deny_write":[home.join(name)]}});
+        }
+        let output = console(policy.clone())?
+            .current_dir(&root)
+            .env("TEST_NAME", name)
+            .arg(r"mkdir ~\%TEST_NAME% && echo allowed>~\%TEST_NAME%\sibling")
+            .output()?;
+        assert!(output.status.success(), "{capped}: {output:?}");
+        assert_eq!(std::fs::read(grant.join("sibling"))?, b"allowed\r\n");
+        std::fs::remove_dir_all(root.join("~"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_protected_leaf_retains_its_directory_until_exit() -> Result<()> {
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let parent = root.join("editable");
+    std::fs::create_dir(&parent)?;
+    let policy = json!({"extends":":workspace","workspace":root,
+        "permission_ceiling":{"filesystem":{"deny":[parent.join("missing")]}}});
+    let output = console(policy)?
+        .current_dir(&root)
+        .arg(r"dir /a /b editable && echo allowed>editable\sibling")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!output.stdout.is_empty());
+    assert_eq!(std::fs::read(parent.join("sibling"))?, b"allowed\r\n");
+    assert_eq!(std::fs::read_dir(&parent)?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn full_filesystem_ceiling_keeps_parent_stable_and_sibling_writable() -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::DELETE;

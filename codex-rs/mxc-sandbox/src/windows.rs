@@ -1,12 +1,14 @@
 //! Resolve executor-local state and launch the decoded MXC helper request.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsHandle;
 use std::os::windows::io::OwnedHandle;
 use std::path::Component;
 use std::path::Path;
@@ -16,6 +18,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_windows_sandbox::DirectoryOpenDisposition;
+use codex_windows_sandbox::create_directory_guard;
 use codex_windows_sandbox::open_directory_no_reparse;
 use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -115,6 +118,7 @@ fn apply_filesystem_ceiling(
     };
     let mut restricted = Vec::new();
     let mut protected_directories = HashMap::new();
+    let mut reparse_points = HashMap::new();
     for (path, full_deny) in deny
         .iter()
         .map(|path| (path, true))
@@ -146,7 +150,7 @@ fn apply_filesystem_ceiling(
                             .map_err(io::Error::other)?,
                         meta.is_dir(),
                         deny,
-                        &mut protected_directories,
+                        &mut reparse_points,
                     )?;
                     break;
                 }
@@ -155,24 +159,8 @@ fn apply_filesystem_ceiling(
                         && may_move
                         && !protected_directories.contains_key(ancestor) =>
                 {
-                    let handle = open_directory_no_reparse(
-                        ancestor,
-                        FILE_TRAVERSE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        DirectoryOpenDisposition::OpenExisting,
-                    )
-                    .map_err(|error| {
-                        let unsupported = error.downcast_ref::<io::Error>()
-                            .is_some_and(|e| e.kind() == io::ErrorKind::Unsupported);
-                        if unsupported {
-                            io::Error::other(format!(
-                                "Windows MXC requires a directly mounted local disk volume to pin directories for {field}"
-                            ))
-                        } else {
-                            io::Error::other(format!("Windows MXC could not pin a directory required by {field}"))
-                        }
-                    })?;
-                    protected_directories.insert(ancestor.to_path_buf(), handle);
+                    let handle = pin_directory(ancestor, field)?;
+                    protected_directories.insert(ancestor.to_path_buf(), (handle, field));
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -189,9 +177,33 @@ fn apply_filesystem_ceiling(
             restricted.push(path.clone());
         }
     }
+    // A directory with a pinned child already stays nonempty. Only the ends
+    // of these chains need a delete-on-close file to prevent reparse changes.
+    let parents = protected_directories
+        .keys()
+        .chain(reparse_points.keys())
+        .filter_map(|path| path.parent())
+        .collect::<HashSet<_>>();
+    let mut handles = Vec::new();
+    for (path, (directory, field)) in &protected_directories {
+        if !parents.contains(path.as_path()) {
+            handles.push(create_directory_guard(directory.as_handle()).map_err(|_| {
+                io::Error::other(format!(
+                    "Windows MXC could not guard a directory required by {field}"
+                ))
+            })?);
+        }
+    }
+    // A directory could have changed before its child or guard was pinned.
+    // Verify every original path with the complete set of handles installed.
+    for (path, (directory, field)) in protected_directories {
+        drop(pin_directory(&path, field)?);
+        handles.push(directory);
+    }
+    handles.extend(reparse_points.into_values());
     if deny_write.is_empty() {
         policy.readwrite_paths = ordinary_write;
-        return Ok(protected_directories.into_values().collect());
+        return Ok(handles);
     }
     for grant in ordinary_write {
         let path = AbsolutePathBuf::from_absolute_path_checked(&grant)?;
@@ -233,7 +245,23 @@ fn apply_filesystem_ceiling(
             grants.push(path.to_string());
         }
     }
-    Ok(protected_directories.into_values().collect())
+    Ok(handles)
+}
+
+fn pin_directory(path: &Path, field: &str) -> io::Result<OwnedHandle> {
+    open_directory_no_reparse(
+        path,
+        FILE_TRAVERSE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        DirectoryOpenDisposition::OpenExisting,
+    )
+    .map_err(|error| {
+        if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::Unsupported) {
+            io::Error::other(format!("Windows MXC requires a directly mounted local disk volume to pin directories for {field}"))
+        } else {
+            io::Error::other(format!("Windows MXC could not pin a directory required by {field}"))
+        }
+    })
 }
 
 /// Hold a full-deny link before reading its destination. A separate denial must
@@ -292,7 +320,7 @@ fn resolve_grant(path: &AbsolutePathBuf) -> io::Result<AbsolutePathBuf> {
                     .as_path()
                     .strip_prefix(ancestor)
                     .map_err(io::Error::other)?;
-                return Ok(base.join(suffix));
+                return AbsolutePathBuf::from_absolute_path_checked(base.as_path().join(suffix));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
