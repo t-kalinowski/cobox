@@ -142,13 +142,13 @@ pub(crate) struct BwrapArgs {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     dev: u64,
     ino: u64,
 }
 
 impl FileIdentity {
-    fn from_metadata(metadata: &Metadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
         Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
@@ -158,6 +158,8 @@ impl FileIdentity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntheticMountTargetKind {
+    /// Reserved under the per-user registry lock. Only its owner may unlink it.
+    CeilingFile,
     EmptyFile,
     EmptyDirectory,
 }
@@ -189,6 +191,14 @@ impl ProtectedCreateTarget {
 }
 
 impl SyntheticMountTarget {
+    pub(crate) fn ceiling_file(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            kind: SyntheticMountTargetKind::CeilingFile,
+            pre_existing_path: None,
+        }
+    }
+
     pub(crate) fn missing(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
@@ -221,6 +231,10 @@ impl SyntheticMountTarget {
         }
     }
 
+    pub(crate) fn mark_synthetic(&mut self) {
+        self.pre_existing_path = None;
+    }
+
     pub(crate) fn preserves_pre_existing_path(&self) -> bool {
         self.pre_existing_path.is_some()
     }
@@ -235,6 +249,7 @@ impl SyntheticMountTarget {
 
     pub(crate) fn should_remove_after_bwrap(&self, metadata: &Metadata) -> bool {
         match self.kind {
+            SyntheticMountTargetKind::CeilingFile => return false, // The registry owns its lease.
             SyntheticMountTargetKind::EmptyFile => {
                 if !metadata.file_type().is_file() || metadata.len() != 0 {
                     return false;
@@ -394,18 +409,13 @@ fn create_bwrap_flags(
         synthetic_mount_targets,
         protected_create_targets,
     } = create_filesystem_args(file_system_sandbox_policy, sandbox_policy_cwd, options)?;
+    let freeze_private_root = filesystem_args.first().is_some_and(|arg| arg == "--tmpfs")
+        && (!options.ceiling_deny.is_empty() || !options.deny_write.is_empty());
     let normalized_command_cwd = normalize_command_cwd_for_bwrap(command_cwd);
     let mut args = Vec::new();
     args.push("--new-session".to_string());
     args.push("--die-with-parent".to_string());
     args.extend(filesystem_args);
-    if options.mask_wsl_interop {
-        // WSL's Windows-process bridge uses Unix sockets under /run/WSL.
-        // Mask them after all filesystem binds so network access cannot bypass
-        // the Linux filesystem policy by launching an unrestricted Windows process.
-        args.push("--tmpfs".to_string());
-        args.push(WSL_INTEROP_DIR.to_string());
-    }
     if (options.mask_wsl_interop || options.mask_wslg_distro) && !options.mount_proc {
         // Without a fresh procfs, the root bind retains the host procfs.
         // Hide it so host process roots cannot restore the masked WSL views.
@@ -428,6 +438,11 @@ fn create_bwrap_flags(
     if options.mount_proc {
         args.push("--proc".to_string());
         args.push("/proc".to_string());
+    }
+    if freeze_private_root {
+        // Finish creating mount destinations first. This nonrecursive remount
+        // leaves the explicitly granted writable mounts intact.
+        args.extend(["--remount-ro".to_owned(), "/".to_owned()]);
     }
     if normalized_command_cwd.as_path() != command_cwd {
         // Bubblewrap otherwise inherits the helper's logical cwd, which can be
@@ -529,6 +544,9 @@ fn create_filesystem_args(
     // A write ceiling only subtracts from actual writable mounts. Adding ordinary
     // Read entries would expose host data under a denied or ungranted ancestor.
     for path in options.deny_write {
+        if options.mask_wsl_interop && path.starts_with(WSL_INTEROP_DIR) {
+            continue; // The final private interop mount is empty and read-only.
+        }
         if [Path::new("/dev"), Path::new("/proc")]
             .iter()
             .any(|virtual_root| path.starts_with(virtual_root) || virtual_root.starts_with(path))
@@ -538,7 +556,13 @@ fn create_filesystem_args(
                     .to_owned(),
             ));
         }
-        if first_writable_symlink_component_in_path(path, &allowed_write_paths).is_some() {
+        if first_symlink_with_writable_parent(path, |parent| {
+            writable_roots
+                .iter()
+                .any(|root| root.is_path_writable(parent))
+        })
+        .is_some()
+        {
             return Err(CodexErr::Fatal(
                 "filesystem.deny_write cannot cross a writable symbolic link on Linux".to_owned(),
             ));
@@ -610,6 +634,15 @@ fn create_filesystem_args(
         .into_iter()
         .map(AbsolutePathBuf::into_path_buf),
     );
+    if options.mask_wsl_interop {
+        // A fresh empty mount below hides every host interop socket. Do not
+        // plan child masks against host inodes that will not exist there.
+        unreadable_roots.retain(|root| {
+            !options.ceiling_deny.contains(root)
+                || root == Path::new(WSL_INTEROP_DIR)
+                || !root.starts_with(WSL_INTEROP_DIR)
+        });
+    }
     unreadable_roots.sort();
     unreadable_roots.dedup();
 
@@ -929,6 +962,15 @@ fn create_filesystem_args(
             if deferred_read_only_subpaths.contains(&subpath) {
                 continue;
             }
+            if options.deny_write.contains(&subpath)
+                && let Some(missing) = first_missing_ceiling_component(&subpath)
+                && !missing.file_name().is_some_and(is_protected_metadata_name)
+                && is_within_allowed_write_paths(&missing, &allowed_write_paths)
+            {
+                append_ceiling_file_bind_data_args(&mut bwrap_args, &missing)?;
+                masks.rebind(&missing, FileSystemAccessMode::Read);
+                continue;
+            }
             let before = bwrap_args.args.len();
             append_read_only_subpath_args(
                 &mut bwrap_args,
@@ -986,16 +1028,33 @@ fn create_filesystem_args(
     )?;
     masks.apply_missing(&mut bwrap_args)?;
 
-    if options.mask_wslg_distro
-        && !unreadable_roots.iter().any(|denied| {
-            let distro = Path::new(WSLG_DISTRO_ROOT);
-            distro.starts_with(denied)
+    let already_hidden = |path: &Path| {
+        unreadable_roots.iter().any(|denied| {
+            path.starts_with(denied)
                 && !allowed_write_paths.iter().any(|root| {
-                    root.starts_with(denied)
-                        && (distro.starts_with(root) || root.starts_with(distro))
+                    root.starts_with(denied) && (path.starts_with(root) || root.starts_with(path))
                 })
         })
-    {
+    };
+    let interop = Path::new(WSL_INTEROP_DIR);
+    if options.mask_wsl_interop && !already_hidden(interop) {
+        // Replace the host interop directory after the last filesystem grant.
+        bwrap_args
+            .args
+            .extend(["--tmpfs".to_owned(), WSL_INTEROP_DIR.to_owned()]);
+        if options
+            .ceiling_deny
+            .iter()
+            .chain(options.deny_write)
+            .any(|path| path.starts_with(interop) || interop.starts_with(path))
+        {
+            bwrap_args
+                .args
+                .extend(["--remount-ro".to_owned(), WSL_INTEROP_DIR.to_owned()]);
+        }
+    }
+
+    if options.mask_wslg_distro && !already_hidden(Path::new(WSLG_DISTRO_ROOT)) {
         // Use the expanded masks, including symlink targets from deny globs.
         // An already hidden ancestor cannot accommodate a new child mount.
         // Otherwise apply this after every grant to exclude the duplicate view.
@@ -1548,6 +1607,14 @@ fn append_missing_read_only_subpath_args(bwrap_args: &mut BwrapArgs, path: &Path
     append_missing_empty_file_bind_data_args(bwrap_args, path)
 }
 
+fn append_ceiling_file_bind_data_args(bwrap_args: &mut BwrapArgs, path: &Path) -> Result<()> {
+    append_empty_file_bind_data_args(bwrap_args, path)?;
+    bwrap_args
+        .synthetic_mount_targets
+        .push(SyntheticMountTarget::ceiling_file(path));
+    Ok(())
+}
+
 fn append_missing_empty_file_bind_data_args(bwrap_args: &mut BwrapArgs, path: &Path) -> Result<()> {
     append_empty_file_bind_data_args(bwrap_args, path)?;
     bwrap_args
@@ -1594,11 +1661,13 @@ struct DenyMounts<'a> {
 impl DenyMounts<'_> {
     /// Follow inherited links inside their own read mount. Its root is an
     /// actual bind destination, even if that spelling is a symlink on the host.
-    /// Crossing into another mount cannot prove shared coverage.
+    /// An inherited link may lead into a different mounted destination.
     fn destination(&self, path: &Path) -> Option<PathBuf> {
-        let mount = path.ancestors().find(|p| self.read_mounts.contains(*p))?;
         let mut spelling = path.to_owned();
         'resolve: for _ in 0..=40 {
+            let mount = spelling
+                .ancestors()
+                .find(|p| self.read_mounts.contains(*p))?;
             let mut current = mount.to_owned();
             let mut parts = spelling.strip_prefix(mount).ok()?.components();
             while let Some(part) = parts.next() {
@@ -1655,7 +1724,7 @@ impl DenyMounts<'_> {
             match access {
                 Some(FileSystemAccessMode::Write) => {
                     args.args.extend(["--perms".to_owned(), "000".to_owned()]);
-                    append_missing_empty_file_bind_data_args(args, path)?;
+                    append_ceiling_file_bind_data_args(args, path)?;
                 }
                 Some(FileSystemAccessMode::Read) => {
                     return Err(CodexErr::Fatal(
@@ -1739,6 +1808,22 @@ fn append_unreadable_roots_args(
         } else {
             root
         };
+        if masks.ceiling.contains(root)
+            && let Some(missing) = first_missing_ceiling_component(root)
+        {
+            if missing.is_symlink() {
+                return Err(CodexErr::Fatal(
+                    "filesystem.deny cannot mask a dangling symbolic link on Linux".to_owned(),
+                ));
+            }
+            let destination = missing
+                .parent()
+                .and_then(|p| masks.destination(p))
+                .zip(missing.file_name())
+                .map(|(parent, name)| parent.join(name));
+            masks.missing.insert(destination.unwrap_or(missing));
+            continue;
+        }
         if root.exists() {
             if masks.ceiling.contains(root)
                 && let Some(target) = &target
@@ -1753,22 +1838,10 @@ fn append_unreadable_roots_args(
                 masked_directories.insert(root.clone());
                 masked_directories.extend(target);
             }
-        } else if let Some(missing) = find_first_non_existent_component(root) {
-            if masks.ceiling.contains(root) {
-                if missing.is_symlink() {
-                    return Err(CodexErr::Fatal(
-                        "filesystem.deny cannot mask a dangling symbolic link on Linux".to_owned(),
-                    ));
-                }
-                let destination = missing
-                    .parent()
-                    .and_then(|p| masks.destination(p))
-                    .zip(missing.file_name())
-                    .map(|(parent, name)| parent.join(name));
-                masks.missing.insert(destination.unwrap_or(missing));
-            } else if is_within_allowed_write_paths(&missing, allowed_write_paths) {
-                append_missing_empty_file_bind_data_args(bwrap_args, &missing)?;
-            }
+        } else if let Some(missing) = find_first_non_existent_component(root)
+            && is_within_allowed_write_paths(&missing, allowed_write_paths)
+        {
+            append_missing_empty_file_bind_data_args(bwrap_args, &missing)?;
         }
     }
     Ok(())
@@ -1818,6 +1891,19 @@ fn append_existing_unreadable_path_args(
     append_empty_file_bind_data_args(bwrap_args, unreadable_root)
 }
 
+fn first_missing_ceiling_component(path: &Path) -> Option<PathBuf> {
+    let missing = find_first_non_existent_component(path);
+    let existing = match &missing {
+        Some(name) => name.parent()?,
+        None => path,
+    };
+    if crate::is_active_file_mount_placeholder(existing) {
+        Some(existing.to_owned())
+    } else {
+        missing
+    }
+}
+
 /// Returns true when `path` is under any allowed writable root.
 fn is_within_allowed_write_paths(path: &Path, allowed_write_paths: &[PathBuf]) -> bool {
     allowed_write_paths
@@ -1858,6 +1944,15 @@ fn first_writable_symlink_component_in_path(
     target_path: &Path,
     allowed_write_paths: &[PathBuf],
 ) -> Option<PathBuf> {
+    first_symlink_with_writable_parent(target_path, |parent| {
+        is_within_allowed_write_paths(parent, allowed_write_paths)
+    })
+}
+
+fn first_symlink_with_writable_parent(
+    target_path: &Path,
+    parent_is_writable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     /*
      * Walk the logical path and report the first symlink component that lives
      * under a writable root. These symlinks are mutable from inside the sandbox,
@@ -1889,11 +1984,7 @@ fn first_writable_symlink_component_in_path(
 
         // Replacing the link requires write access to its parent. A symlink
         // which is itself the writable root can have an immutable directory entry.
-        if metadata.file_type().is_symlink()
-            && current
-                .parent()
-                .is_some_and(|parent| is_within_allowed_write_paths(parent, allowed_write_paths))
-        {
+        if metadata.file_type().is_symlink() && current.parent().is_some_and(&parent_is_writable) {
             return Some(current);
         }
     }
@@ -1983,6 +2074,138 @@ mod tests {
             },
         )
         .map(|plan| plan.args)
+    }
+
+    #[test]
+    fn ceiling_mount_plan_finishes_the_private_root_read_only() {
+        let temp = TempDir::new().unwrap();
+        let grant = temp.path().join("out");
+        std::fs::create_dir(&grant).unwrap();
+        let absent = temp.path().join("private-name");
+        let path = std::slice::from_ref(&absent);
+        for (deny, deny_write) in [(path, &[][..]), (&[][..], path)] {
+            let args =
+                ceiling_mount_plan(&[(&grant, FileSystemAccessMode::Write)], deny, deny_write)
+                    .expect("scoped filesystem");
+            let root = args
+                .windows(2)
+                .position(|a| a == ["--remount-ro", "/"])
+                .unwrap();
+            let grant = path_to_string(&grant);
+            assert!(
+                args[..root]
+                    .windows(3)
+                    .any(|a| a == ["--bind", &grant, &grant])
+            );
+            assert!(args[..root].windows(2).any(|a| a == ["--proc", "/proc"]));
+        }
+    }
+
+    #[test]
+    fn ceiling_mount_plan_follows_a_link_between_scoped_read_mounts() {
+        let temp = TempDir::new().unwrap();
+        let left = temp.path().join("left");
+        let right = temp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let file = right.join("record");
+        std::fs::write(&file, []).unwrap();
+        let link = left.join("record");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let args = ceiling_mount_plan(
+            &[
+                (&left, FileSystemAccessMode::Read),
+                (&right, FileSystemAccessMode::Read),
+            ],
+            &[link.clone(), file.clone()],
+            &[],
+        )
+        .unwrap();
+        assert_file_masked(&args, &file);
+        assert!(
+            !args
+                .windows(3)
+                .any(|a| a[0] == "--ro-bind-data" && a[2] == path_to_string(&link))
+        );
+    }
+
+    #[test]
+    fn write_ceiling_mount_plan_accepts_a_link_in_a_read_only_carveout() {
+        let temp = TempDir::new().unwrap();
+        let readonly = temp.path().join("published");
+        std::fs::create_dir(&readonly).unwrap();
+        let file = temp.path().join("document");
+        std::fs::write(&file, []).unwrap();
+        let link = readonly.join("reference");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let args = ceiling_mount_plan(
+            &[
+                (temp.path(), FileSystemAccessMode::Write),
+                (&readonly, FileSystemAccessMode::Read),
+            ],
+            &[],
+            &[link, file.clone()],
+        )
+        .expect("stable directory entry");
+        let file = path_to_string(&file);
+        assert!(args.windows(3).any(|a| a == ["--ro-bind", &file, &file]));
+    }
+
+    #[test]
+    fn ceiling_mount_plan_respects_wsl_interop_mask_boundaries() {
+        let interop = PathBuf::from(WSL_INTEROP_DIR);
+        let run = PathBuf::from("/run");
+        for deny in [&interop, &run].into_iter().filter(|path| path.is_dir()) {
+            let entries = vec![
+                FileSystemSandboxEntry::new(
+                    AbsolutePathBuf::try_from("/").unwrap().into(),
+                    FileSystemAccessMode::Read,
+                ),
+                FileSystemSandboxEntry::new(
+                    AbsolutePathBuf::try_from(deny.as_path()).unwrap().into(),
+                    FileSystemAccessMode::Deny,
+                ),
+            ];
+            let args = create_bwrap_command_args(
+                vec!["/bin/true".to_owned()],
+                &FileSystemSandboxPolicy::restricted(entries),
+                Path::new("/"),
+                Path::new("/"),
+                BwrapOptions {
+                    ceiling_deny: std::slice::from_ref(deny),
+                    mask_wsl_interop: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .args;
+            let mask = args
+                .windows(2)
+                .position(|a| a == ["--remount-ro", &path_to_string(deny)])
+                .unwrap();
+            assert!(
+                !args[mask + 2..]
+                    .windows(2)
+                    .any(|a| a == ["--tmpfs", WSL_INTEROP_DIR])
+            );
+        }
+        let args = create_bwrap_command_args(
+            vec!["/bin/true".to_owned()],
+            &PermissionProfile::read_only().file_system_sandbox_policy(),
+            Path::new("/"),
+            Path::new("/"),
+            BwrapOptions {
+                deny_write: std::slice::from_ref(&run),
+                mask_wsl_interop: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .args;
+        assert!(
+            args.windows(4)
+                .any(|a| a == ["--tmpfs", WSL_INTEROP_DIR, "--remount-ro", WSL_INTEROP_DIR])
+        );
     }
 
     #[test]

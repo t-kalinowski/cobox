@@ -498,6 +498,20 @@ fn path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
                 Ok(target) => target,
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                #[cfg(target_os = "linux")]
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotADirectory
+                        && component.parent().is_some_and(|parent| {
+                            codex_linux_sandbox::is_active_file_mount_placeholder(parent)
+                                || std::fs::symlink_metadata(parent).is_err_and(|error| {
+                                    error.kind() == std::io::ErrorKind::NotFound
+                                })
+                        }) =>
+                {
+                    // The remainder is absent. Every link before the registered
+                    // mountpoint has already been expanded in this walk.
+                    return Ok(paths);
+                }
                 Err(error) => return Err(path_resolution_error(error)),
             };
             validate_link_target(&target)?;

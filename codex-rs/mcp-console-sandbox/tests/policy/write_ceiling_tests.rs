@@ -2,6 +2,55 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn concurrent_ceilings_share_the_first_missing_component() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let placeholder = root.join("future");
+    for (first_field, second_field, denied) in [
+        ("deny", "deny", placeholder.join("record")),
+        ("deny", "deny", placeholder.clone()),
+        ("deny_write", "deny", placeholder.join("record")),
+        ("deny", "deny_write", placeholder.clone()),
+    ] {
+        let mut request = fixture("ready-stdin", &[]);
+        request["filesystem"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":{"type":"path","path":root},"access":"write"}));
+        let mut start = |field: &str| {
+            request["permission_ceiling"] = json!({"filesystem":{(field):[denied]}});
+            let (mut child, mut bootstrap) = spawn(runner(&root).stdin(Stdio::piped()));
+            bootstrap.write_all(&frame(&request)).unwrap();
+            drop(bootstrap);
+            let mut ready = [0; 5];
+            if child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .is_err()
+            {
+                panic!(
+                    "launch did not reach ready: {:?}",
+                    child.wait_with_output().unwrap()
+                );
+            }
+            assert_eq!(&ready, b"ready");
+            child
+        };
+        let first = start(first_field);
+        let second = start(second_field);
+        assert!(first.wait_with_output().unwrap().status.success());
+        assert!(
+            placeholder.is_file(),
+            "second launch still owns the mountpoint"
+        );
+        assert!(second.wait_with_output().unwrap().status.success());
+        assert!(!placeholder.exists(), "last launch released the mountpoint");
+    }
+}
+
+#[test]
 fn write_ceiling_applies_the_restricted_filesystem_socket_policy_with_open_networking() {
     let dir = tempfile::tempdir().unwrap();
     let protected = dir.path().join("record");

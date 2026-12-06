@@ -99,14 +99,18 @@ rejects a parent component after a named component within the same link target.
 Path resolution errors identify the field and list index without printing the path.
 On Linux, both lists retain existing writable directory ancestors through launch.
 For a full denial under a writable bind, Linux masks the first missing
-component with an unreadable placeholder. A missing name on a live read-only
-bind, a missing device name without a supporting mount, and a dangling link
+component with an unreadable placeholder. Concurrent launches share that
+temporary file until the last one exits. A scoped filesystem with either
+ceiling finishes its private root read-only. Its writable bind mounts retain
+their ordinary permissions. A missing name on a live read-only host bind, a missing device name without a supporting mount, and a dangling link
 selected for masking are setup errors.
 Neither list can cover `/proc`, any path beneath it, or the filesystem root.
 Paths overlapping `/dev` cannot carry a write ceiling. A full deny beneath a
 direct child of `/dev` requires an ordinary writable mount of `/dev` or that
 child. Linux also rejects write ceilings that cross writable symbolic links or
-use the WSLg distro alias.
+use the WSLg distro alias. A read-only parent can contain a stable link to a
+different mounted directory. On WSL, a ceiling that includes the interop
+directory or a descendant also covers the empty private mount that hides it.
 On Windows, MXC holds existing writable ancestor directories in place for both
 lists until the workload retires. This also prevents other processes from
 renaming them. A pinned directory without a pinned child holds a temporary
