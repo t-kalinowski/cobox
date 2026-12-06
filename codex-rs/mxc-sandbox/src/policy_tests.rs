@@ -240,6 +240,52 @@ fn native_filesystem_ceiling_checks_ownership_and_redacts_failures() -> Result<(
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn supervisor_prepares_full_denials_supplied_separately_from_the_profile() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = canonical_root(&workspace)?;
+    let protected = AbsolutePathBuf::from_absolute_path(root.join("protected"))?;
+    let nested = protected.join("nested");
+    let sibling = root.join("sibling");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::create_dir(&sibling)?;
+    let profile = FileSystemSandboxPolicy::restricted(vec![
+        entry(&protected, FileSystemAccessMode::Read)?,
+        entry(&nested, FileSystemAccessMode::Write)?,
+        entry(&sibling, FileSystemAccessMode::Write)?,
+    ]);
+    let mut env = HashMap::new();
+    create_command_args(CreateMxcCommandArgsParams {
+        command: vec!["cmd.exe".into()],
+        permission_profile: &PermissionProfile::from_runtime_permissions(
+            &profile,
+            NetworkSandboxPolicy::Restricted,
+        ),
+        deny: std::slice::from_ref(&protected),
+        deny_write: &[],
+        sandbox_policy_cwd: &root,
+        managed_network: None,
+        env: &mut env,
+    })?;
+    let _pins = crate::prepare_supervised_filesystem(&mut env, &root)?;
+    let payload = codex_windows_sandbox::environment_transport::decode_and_scrub(&mut env)?;
+    let request: serde_json::Value = serde_json::from_str(&payload)?;
+    let paths = &request["supervised_filesystem"];
+    let includes = |field: &str, path: &Path| {
+        paths[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|grant| grant.as_str().map(Path::new) == Some(path))
+    };
+    assert!(includes("denied_paths", &protected));
+    assert!(!includes("readonly_paths", &protected));
+    assert!(!includes("readwrite_paths", &nested));
+    assert!(includes("readwrite_paths", &sibling));
+    Ok(())
+}
+
 fn entry(path: &Path, access: FileSystemAccessMode) -> Result<FileSystemSandboxEntry> {
     Ok(FileSystemSandboxEntry::new(
         AbsolutePathBuf::from_absolute_path(path)?.into(),

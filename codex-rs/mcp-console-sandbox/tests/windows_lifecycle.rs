@@ -217,6 +217,47 @@ fn read_only_policy_denies_target_writes() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn confirmed_helper_spawn_failure_removes_private_storage() -> Result<()> {
+    use windows_sys::Win32::System::JobObjects::*;
+    if !mxc_support::available()? {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let mut config = configuration(root.path());
+    config["permission_ceiling"] = json!({"filesystem": {"deny": [root.path().join("unused")]}});
+    let mut command = runner(root.path(), "tree")?;
+    command.env("CONSOLE_POLICY", config.to_string());
+
+    // The runner can start, but a one-process Job cannot admit its helper.
+    let job = codex_utils_pty::JobObject::create_without_breakaway()?;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    anyhow::ensure!(
+        unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        } != 0,
+        "set fixture process limit: {}",
+        std::io::Error::last_os_error()
+    );
+    let output = job
+        .spawn_contained(&mut command.into())?
+        .wait_with_output()
+        .await?;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(std::fs::read_dir(root.path())?.count(), 0, "{output:?}");
+    assert!(String::from_utf8(output.stderr)?.contains("spawn Windows MXC helper"));
+    Ok(())
+}
+
 #[test]
 fn root_exit_retires_descendants_before_removing_storage() -> Result<()> {
     if !mxc_support::available()? {

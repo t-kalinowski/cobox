@@ -201,31 +201,37 @@ fn apply_filesystem_ceiling(
         handles.push(directory);
     }
     handles.extend(reparse_points.into_values());
-    if deny_write.is_empty() {
-        policy.readwrite_paths = ordinary_write;
-        return Ok(handles);
-    }
-    for grant in ordinary_write {
-        let path = AbsolutePathBuf::from_absolute_path_checked(&grant)?;
-        // MXC checks a junction's resolved target. Also intersect a narrower
-        // grant which names a descendant through an independent junction.
-        let resolved = resolve_grant(&path)?;
-        if [path.as_path(), resolved.as_path()]
-            .into_iter()
-            .flat_map(Path::ancestors)
-            .filter_map(Path::to_str)
-            .any(|ancestor| {
-                deny_write.iter().any(|ceiling| {
-                    ceiling
-                        .to_str()
-                        .is_some_and(|cap| windows_paths_equal_ignore_case(ancestor, cap))
-                })
-            })
-        {
-            restricted.push(path);
-        } else {
-            policy.readwrite_paths.push(grant);
+    let ordinary_read = std::mem::take(&mut policy.readonly_paths);
+    for (grants, writable) in [(ordinary_write, true), (ordinary_read, false)] {
+        for grant in grants {
+            let keep = if writable {
+                &mut policy.readwrite_paths
+            } else {
+                &mut policy.readonly_paths
+            };
+            if deny.is_empty() && !writable {
+                keep.push(grant);
+                continue;
+            }
+            let path = AbsolutePathBuf::from_absolute_path_checked(&grant)?;
+            // MXC grants may also reach a protected descendant through a separate junction.
+            let resolved = resolve_grant(&path)?;
+            let covered = |limits: &[AbsolutePathBuf]| {
+                beneath_ceiling(path.as_path(), limits)
+                    || beneath_ceiling(resolved.as_path(), limits)
+            };
+            if covered(deny) {
+                continue;
+            }
+            if writable && covered(deny_write) {
+                restricted.push(path);
+            } else {
+                keep.push(grant);
+            }
         }
+    }
+    for path in deny {
+        add_grant(&mut policy.denied_paths, path)?;
     }
     for path in restricted {
         let grants = match std::fs::symlink_metadata(path.as_path()) {
@@ -235,17 +241,34 @@ fn apply_filesystem_ceiling(
             Err(e) if e.kind() == io::ErrorKind::NotFound => &mut policy.denied_paths,
             Err(e) => return Err(e),
         };
-        let path = path
-            .to_str()
-            .ok_or_else(|| io::Error::other("MXC requires Unicode filesystem paths"))?;
-        if !grants
-            .iter()
-            .any(|p| windows_paths_equal_ignore_case(p, path))
-        {
-            grants.push(path.to_string());
+        // A write-only adjustment must never reintroduce a full-denied name.
+        if !beneath_ceiling(path.as_path(), deny) {
+            add_grant(grants, &path)?;
         }
     }
     Ok(handles)
+}
+
+fn add_grant(grants: &mut Vec<String>, path: &AbsolutePathBuf) -> io::Result<()> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("MXC requires Unicode filesystem paths"))?;
+    if !grants
+        .iter()
+        .any(|p| windows_paths_equal_ignore_case(p, path))
+    {
+        grants.push(path.to_owned());
+    }
+    Ok(())
+}
+
+fn beneath_ceiling(path: &Path, limits: &[AbsolutePathBuf]) -> bool {
+    path.ancestors().filter_map(Path::to_str).any(|ancestor| {
+        limits
+            .iter()
+            .filter_map(|p| p.to_str())
+            .any(|p| windows_paths_equal_ignore_case(p, ancestor))
+    })
 }
 
 fn pin_directory(path: &Path, field: &str) -> io::Result<OwnedHandle> {
@@ -296,16 +319,7 @@ fn pin_denied_reparse_point(
     let parent = link.parent().ok_or_else(invalid)?;
     let mirror = AbsolutePathBuf::from_absolute_path_checked(parent.join(target).join(suffix))
         .map_err(|_| invalid())?;
-    if mirror
-        .as_path()
-        .ancestors()
-        .filter_map(Path::to_str)
-        .any(|candidate| {
-            deny.iter()
-                .filter_map(|path| path.to_str())
-                .any(|path| windows_paths_equal_ignore_case(path, candidate))
-        })
-    {
+    if beneath_ceiling(mirror.as_path(), deny) {
         Ok(())
     } else {
         Err(invalid())
@@ -426,10 +440,8 @@ fn prepare_request(
     }
     let handles =
         apply_filesystem_ceiling(&mut request.policy, &command.deny, &command.deny_write)?;
-    if !command.deny_write.is_empty() {
-        request.policy = crate::policy::normalize_policy(request.policy)
-            .map_err(|_| anyhow::anyhow!("Windows MXC could not verify {field} path identities"))?;
-    }
+    request.policy = crate::policy::normalize_policy(request.policy)
+        .map_err(|_| anyhow::anyhow!("Windows MXC could not verify {field} path identities"))?;
     Ok((request, handles))
 }
 

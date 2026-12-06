@@ -131,6 +131,7 @@ pub(crate) fn run() -> Result<i32> {
     let profile = PermissionProfile::from_runtime_permissions(&filesystem, network);
     let mut job = codex_utils_pty::JobObject::create_without_breakaway()?;
     let mut retained_storage = None;
+    let mut retirement_confirmed = false;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -198,11 +199,17 @@ pub(crate) fn run() -> Result<i32> {
                 Arc::clone(&job),
             )
             .await
-            .or_else(|error| {
-                if filesystem_ceiling {
-                    codex_utils_pty::retire_job(&job)?;
+            .map_err(|error| {
+                let error = error.context("spawn Windows MXC helper");
+                if filesystem_ceiling || retained_storage.is_some() {
+                    if let Err(retirement) = codex_utils_pty::retire_job(&job) {
+                        return error.context(format!(
+                            "could not confirm Windows Job retirement: {retirement}"
+                        ));
+                    }
+                    retirement_confirmed = true;
                 }
-                Err(error)
+                error
             })?;
             // The bridge owns I/O and waits for the backend's confirmed Job retirement.
             let cancellation = async move {
@@ -213,13 +220,14 @@ pub(crate) fn run() -> Result<i32> {
                 cancellation,
             )
             .await;
+            retirement_confirmed = result.is_some();
             if let Some(proxy) = proxy {
                 proxy.handle.shutdown().await?;
             }
             Ok::<_, anyhow::Error>(result)
         });
     if let Some(storage) = retained_storage {
-        if matches!(result, Ok(None) | Err(_)) {
+        if !retirement_confirmed {
             eprintln!(
                 "private storage retained after unconfirmed retirement: {}",
                 storage.display()
