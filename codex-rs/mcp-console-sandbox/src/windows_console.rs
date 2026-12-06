@@ -125,7 +125,7 @@ pub(crate) fn run() -> Result<i32> {
         &mut filesystem,
         &request.cwd,
         &workspace,
-        storage.as_ref().map(|storage| storage.path()),
+        storage.as_ref().map(tempfile::TempDir::path),
     )?;
     let profile = PermissionProfile::from_runtime_permissions(&filesystem, network)
         .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&workspace));
