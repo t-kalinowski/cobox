@@ -8,6 +8,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
@@ -1153,6 +1154,9 @@ fn reserve_ceiling_file(
 fn register_synthetic_mount_targets(
     targets: &[crate::bwrap::SyntheticMountTarget],
 ) -> Vec<SyntheticMountTargetRegistration> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
     with_synthetic_mount_registry_lock(|| {
         let mut registered = Vec::with_capacity(targets.len());
         for target in targets {
@@ -1204,6 +1208,9 @@ fn register_synthetic_mount_target(
 fn register_protected_create_targets(
     targets: &[crate::bwrap::ProtectedCreateTarget],
 ) -> Vec<ProtectedCreateTargetRegistration> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
     with_synthetic_mount_registry_lock(|| {
         targets
             .iter()
@@ -1304,6 +1311,9 @@ fn synthetic_mount_marker_dir_has_active_process_matching(
 }
 
 fn cleanup_synthetic_mount_targets(targets: &[SyntheticMountTargetRegistration]) {
+    if targets.is_empty() {
+        return;
+    }
     with_synthetic_mount_registry_lock(|| cleanup_registered_targets(targets));
 }
 
@@ -1355,6 +1365,9 @@ fn cleanup_registered_targets(targets: &[SyntheticMountTargetRegistration]) {
 }
 
 fn cleanup_protected_create_targets(targets: &[ProtectedCreateTargetRegistration]) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
     with_synthetic_mount_registry_lock(|| {
         for target in targets.iter().rev() {
             match fs::remove_file(&target.marker_file) {
@@ -1522,8 +1535,8 @@ fn process_is_active(pid: libc::pid_t) -> bool {
 }
 
 fn with_synthetic_mount_registry_lock<T>(f: impl FnOnce() -> T) -> T {
-    let registry_root = synthetic_mount_registry_root();
-    fs::create_dir_all(&registry_root).unwrap_or_else(|err| {
+    let registry_root = &MountRegistry::current().shared;
+    create_synthetic_mount_registry(registry_root).unwrap_or_else(|err| {
         panic!(
             "failed to create synthetic bubblewrap mount registry {}: {err}",
             registry_root.display()
@@ -1561,35 +1574,74 @@ fn with_synthetic_mount_registry_lock<T>(f: impl FnOnce() -> T) -> T {
 }
 
 fn synthetic_mount_marker_dir(path: &Path) -> PathBuf {
-    synthetic_mount_registry_root().join(format!("{:016x}", hash_path(path)))
+    MountRegistry::current()
+        .shared
+        .join(format!("{:016x}", hash_path(path)))
 }
 
-pub(crate) fn synthetic_mount_registry_root() -> PathBuf {
-    static REGISTRY_ROOT: OnceLock<PathBuf> = OnceLock::new();
+/// The shared registry owns all host mountpoints. The caller's temp directory
+/// retains its reserved read-only name, but never tracks a second set of leases.
+pub(crate) struct MountRegistry {
+    pub(crate) shared: PathBuf,
+    launcher: PathBuf,
+}
 
-    REGISTRY_ROOT
-        .get_or_init(|| {
-            let effective_uid = unsafe { libc::geteuid() };
-            let temp_dir = std::env::temp_dir();
-            let temp_dir = temp_dir.canonicalize().unwrap_or_else(|err| {
-                panic!(
-                    "failed to resolve synthetic mount registry temp directory {}: {err}",
-                    temp_dir.display()
-                )
+impl MountRegistry {
+    pub(crate) fn current() -> &'static Self {
+        static REGISTRY: OnceLock<MountRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| {
+            let name = format!("codex-bwrap-synthetic-mount-targets-{}", unsafe {
+                libc::geteuid()
             });
-            let registry_root = temp_dir.join(format!(
-                "codex-bwrap-synthetic-mount-targets-{effective_uid}"
-            ));
-            // A registry symlink can redirect bookkeeping into a writable root
-            // that does not overlap TMPDIR, bypassing its read-only mount.
+            let temp = std::env::temp_dir();
+            let launcher = temp
+                .canonicalize()
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "failed to resolve synthetic mount registry temp directory {}: {err}",
+                        temp.display()
+                    )
+                })
+                .join(&name);
             assert!(
-                !registry_root.is_symlink(),
+                !launcher.is_symlink(),
                 "synthetic mount registry must not be a symlink: {}",
-                registry_root.display()
+                launcher.display()
             );
-            registry_root
+            // Merely planning an unrelated grant need not create or open /tmp.
+            // Actual registrations and writable binds exposing this registry must.
+            let system = Path::new("/tmp");
+            let shared = system
+                .canonicalize()
+                .unwrap_or_else(|_| system.to_owned())
+                .join(name);
+            MountRegistry { shared, launcher }
         })
-        .clone()
+    }
+
+    pub(crate) fn reserved_paths(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.shared.as_path())
+            .chain((self.launcher != self.shared).then_some(self.launcher.as_path()))
+    }
+}
+
+pub(crate) fn create_synthetic_mount_registry(root: &Path) -> std::io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "synthetic mount registry must be a directory owned and writable only by the effective user",
+        ));
+    }
+    Ok(())
 }
 
 fn hash_path(path: &Path) -> u64 {

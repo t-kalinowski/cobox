@@ -102,7 +102,12 @@ Path resolution errors identify the field and list index without printing the pa
 On Linux, both lists retain existing writable directory ancestors through launch.
 For a full denial under a writable bind, Linux masks the first missing
 component with an unreadable placeholder. Concurrent launches share that
-temporary file until the last one exits, even when their launcher temp directories differ. A scoped filesystem with either
+temporary file until the last one exits. Launchers with the same effective
+user and host mount namespace use one lease registry under the system `/tmp`,
+even when their own `TMPDIR` settings differ. The registry directory must be
+owned by that user and must not permit other users to write. The launcher
+creates it when recording ownership or protecting the directory against a
+writable bind. A scoped filesystem with either
 ceiling finishes its private root read-only. Its writable bind mounts retain
 their ordinary permissions. A missing name on a live read-only host bind, a missing device name without a supporting mount, and a dangling link
 selected for masking are setup errors.

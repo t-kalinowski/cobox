@@ -279,16 +279,24 @@ impl PermissionCeiling {
                 let native = path.to_abs_path().context(
                     "the filesystem permission ceiling requires native filesystem paths",
                 )?;
-                // Linux omits an ordinary writable bind with no mountable
-                // source. Seatbelt validates those same ordinary paths.
-                #[cfg(target_os = "linux")]
-                if access.can_write()
-                    && std::fs::metadata(native.as_path())
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
-                {
-                    continue;
-                }
-                let resolved = resolve_existing_prefix(&native, /*links*/ 0)?;
+                let resolved = match resolve_existing_prefix(&native, /*links*/ 0) {
+                    Ok(path) => path,
+                    #[cfg(target_os = "linux")]
+                    Err(_)
+                        if access.can_read()
+                            && std::fs::metadata(native.as_path())
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory) =>
+                    {
+                        // A path below a non-directory cannot supply a bind or
+                        // project any aliases. Keep ordinary Read entries for
+                        // Linux's separate validation of writable-root carveouts.
+                        if access.can_write() {
+                            continue;
+                        }
+                        native.clone()
+                    }
+                    Err(error) => return Err(error),
+                };
                 let path = if access.can_read() {
                     if covered(&native) || covered(&resolved) {
                         if access.can_write() || ordinary.can_write_path(&path)? {

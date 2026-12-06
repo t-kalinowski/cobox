@@ -29,7 +29,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::linux_run_main::synthetic_mount_registry_root;
+use crate::linux_run_main::MountRegistry;
+use crate::linux_run_main::create_synthetic_mount_registry;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::permissions::is_protected_metadata_name;
@@ -985,21 +986,22 @@ fn create_filesystem_args(
         // Protect the registry only where a writable bind exposes it. Apply
         // this before deny masks so a denied parent stays hidden, rather than
         // trying to recreate the registry beneath an already read-only tmpfs.
-        let registry_root = synthetic_mount_registry_root();
-        let registry_mount = if registry_root.starts_with(mount_root) {
-            Some(registry_root.as_path())
-        } else if mount_root.starts_with(&registry_root) {
-            Some(mount_root)
-        } else {
-            None
-        };
-        if let Some(registry_mount) = registry_mount {
-            masks.rebind(registry_mount, FileSystemAccessMode::Read);
-            fs::create_dir_all(&registry_root)?;
-            bwrap_args.args.push("--ro-bind".to_string());
-            bwrap_args.args.push(path_to_string(registry_mount));
-            bwrap_args.args.push(path_to_string(registry_mount));
-            append_daemon_socket_masks(&mut bwrap_args.args, registry_mount, &daemon_directories)?;
+        for registry in MountRegistry::current().reserved_paths() {
+            let mount = if registry.starts_with(mount_root) {
+                registry
+            } else if mount_root.starts_with(registry) {
+                mount_root
+            } else {
+                continue;
+            };
+            masks.rebind(mount, FileSystemAccessMode::Read);
+            create_synthetic_mount_registry(registry)?;
+            bwrap_args.args.extend([
+                "--ro-bind".to_string(),
+                path_to_string(mount),
+                path_to_string(mount),
+            ]);
+            append_daemon_socket_masks(&mut bwrap_args.args, mount, &daemon_directories)?;
         }
         let mut nested_unreadable_roots: Vec<PathBuf> = unreadable_roots
             .iter()
@@ -1665,9 +1667,17 @@ impl DenyMounts<'_> {
     fn destination(&self, path: &Path) -> Option<PathBuf> {
         let mut spelling = path.to_owned();
         'resolve: for _ in 0..=40 {
-            let mount = spelling
-                .ancestors()
-                .find(|p| self.read_mounts.contains(*p))?;
+            let Some(mount) = spelling.ancestors().find(|p| self.read_mounts.contains(*p)) else {
+                // Outside the host binds, the private root can receive the
+                // independently requested target mask. An inherited absolute
+                // symlink inside a read bind cannot itself be a mountpoint.
+                return (!spelling.starts_with("/dev")
+                    && !spelling
+                        .components()
+                        .any(|p| p == std::path::Component::ParentDir)
+                    && self.ceiling.iter().any(|deny| spelling.starts_with(deny)))
+                .then_some(spelling);
+            };
             let mut current = mount.to_owned();
             let mut parts = spelling.strip_prefix(mount).ok()?.components();
             while let Some(part) = parts.next() {
@@ -2112,21 +2122,22 @@ mod tests {
         std::fs::write(&file, []).unwrap();
         let link = left.join("record");
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        let args = ceiling_mount_plan(
-            &[
-                (&left, FileSystemAccessMode::Read),
-                (&right, FileSystemAccessMode::Read),
-            ],
-            &[link.clone(), file.clone()],
-            &[],
-        )
-        .unwrap();
-        assert_file_masked(&args, &file);
-        assert!(
-            !args
-                .windows(3)
-                .any(|a| a[0] == "--ro-bind-data" && a[2] == path_to_string(&link))
-        );
+        let left_mount = (left.as_path(), FileSystemAccessMode::Read);
+        for grants in [
+            vec![left_mount],
+            vec![left_mount, (right.as_path(), FileSystemAccessMode::Read)],
+        ] {
+            let args = ceiling_mount_plan(&grants, &[link.clone(), file.clone()], &[]).unwrap();
+            if grants.len() == 2 {
+                assert_file_masked(&args, &file);
+            }
+            assert!(
+                !args
+                    .windows(3)
+                    .any(|a| a[0] == "--ro-bind-data" && a[2] == path_to_string(&link)),
+                "a read mount inherits the link; its mountpoint is the target"
+            );
+        }
     }
 
     #[test]
@@ -2870,7 +2881,7 @@ mod tests {
 
     #[test]
     fn registry_protection_precedes_denied_parent_mask() {
-        let registry_root = synthetic_mount_registry_root();
+        let registry_root = &MountRegistry::current().shared;
         let temp_root = registry_root.parent().expect("registry parent");
         let policy = FileSystemSandboxPolicy::restricted(vec![
             FileSystemSandboxEntry {
@@ -2891,7 +2902,7 @@ mod tests {
 
         let args = create_filesystem_args(&policy, Path::new("/"), BwrapOptions::default())
             .expect("filesystem args");
-        let registry_path = path_to_string(&registry_root);
+        let registry_path = path_to_string(registry_root);
         let temp_path = path_to_string(temp_root);
         let registry_bind = args
             .args

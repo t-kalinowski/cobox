@@ -65,22 +65,29 @@ fn unrestricted_ignores_discarded_grants_when_a_ceiling_is_present() {
 // Linux skips nonexistent bind sources. Seatbelt diagnoses the ordinary grant.
 #[cfg(target_os = "linux")]
 #[test]
-fn an_unmountable_ordinary_write_grant_keeps_its_native_behavior() {
+fn unmountable_ordinary_grants_keep_their_native_behavior() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("regular-file");
     std::fs::write(&file, "ordinary fixture").unwrap();
-    let mut value = request(&["/bin/echo", "ready"]);
-    value["filesystem"]["entries"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"path":{"type":"path","path":file.join("absent")},"access":"write"}));
-    let output = run(frame(&value), &[]);
-    assert!(output.status.success(), "ordinary policy: {output:?}");
-    value["permission_ceiling"] =
-        json!({"filesystem":{"deny_write":[dir.path().join("separate")]}});
-    let output = run(frame(&value), &[]);
-    assert!(output.status.success(), "capped policy: {output:?}");
-    assert_eq!(output.stdout, b"ready\n");
+    let separate = dir.path().join("separate");
+    std::fs::write(&separate, "covered fixture").unwrap();
+    for access in ["write", "read"] {
+        let mut value = request(&["/bin/echo", "ready"]);
+        value["filesystem"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":{"type":"path","path":file.join("absent")},"access":access}));
+        for ceiling in [
+            json!({}),
+            json!({"filesystem":{"deny":[separate]}}),
+            json!({"filesystem":{"deny_write":[separate]}}),
+        ] {
+            value["permission_ceiling"] = ceiling;
+            let output = run(frame(&value), &[]);
+            assert!(output.status.success(), "{access}: {output:?}");
+            assert_eq!(output.stdout, b"ready\n");
+        }
+    }
 }
 
 #[test]

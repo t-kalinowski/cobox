@@ -383,8 +383,8 @@ fn cleanup_synthetic_mount_targets_removes_only_empty_mount_targets() {
 fn synthetic_mount_registry_root_is_unique_to_effective_user() {
     let effective_uid = unsafe { libc::geteuid() };
     assert_eq!(
-        synthetic_mount_registry_root(),
-        std::env::temp_dir()
+        MountRegistry::current().shared,
+        Path::new("/tmp")
             .canonicalize()
             .expect("resolve temp directory")
             .join(format!(

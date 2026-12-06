@@ -6,6 +6,8 @@ fn concurrent_ceilings_share_the_first_missing_component() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let placeholder = root.join("future");
+    let first_temp = tempfile::tempdir().unwrap();
+    let second_temp = tempfile::tempdir().unwrap();
     for (first_field, second_field, denied) in [
         ("deny", "deny", placeholder.join("record")),
         ("deny", "deny", placeholder.clone()),
@@ -17,29 +19,12 @@ fn concurrent_ceilings_share_the_first_missing_component() {
             .as_array_mut()
             .unwrap()
             .push(json!({"path":{"type":"path","path":root},"access":"write"}));
-        let mut start = |field: &str| {
+        let mut start = |field: &str, temp: &Path| {
             request["permission_ceiling"] = json!({"filesystem":{(field):[denied]}});
-            let (mut child, mut bootstrap) = spawn(runner(&root).stdin(Stdio::piped()));
-            bootstrap.write_all(&frame(&request)).unwrap();
-            drop(bootstrap);
-            let mut ready = [0; 5];
-            if child
-                .stdout
-                .as_mut()
-                .unwrap()
-                .read_exact(&mut ready)
-                .is_err()
-            {
-                panic!(
-                    "launch did not reach ready: {:?}",
-                    child.wait_with_output().unwrap()
-                );
-            }
-            assert_eq!(&ready, b"ready");
-            child
+            start_ready(&root, temp, &request)
         };
-        let first = start(first_field);
-        let second = start(second_field);
+        let first = start(first_field, first_temp.path());
+        let second = start(second_field, second_temp.path());
         assert!(first.wait_with_output().unwrap().status.success());
         assert!(
             placeholder.is_file(),
@@ -48,6 +33,71 @@ fn concurrent_ceilings_share_the_first_missing_component() {
         assert!(second.wait_with_output().unwrap().status.success());
         assert!(!placeholder.exists(), "last launch released the mountpoint");
     }
+}
+
+#[test]
+fn ordinary_and_capped_launches_share_workspace_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first_temp = tempfile::tempdir().unwrap();
+    let second_temp = tempfile::tempdir().unwrap();
+    let metadata = root.join(".git");
+    let published = root.join("published");
+    std::fs::write(&published, "original").unwrap();
+    let mut ordinary = fixture("ready-stdin", &[]);
+    ordinary["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":root},"access":"write"}),
+            json!({"path":{"type":"path","path":metadata},"access":"read"}),
+        ]);
+    let mut capped = ordinary.clone();
+    capped["permission_ceiling"] = json!({"filesystem":{"deny_write":[published]}});
+    for (first, second) in [(&ordinary, &capped), (&capped, &ordinary)] {
+        let first = start_ready(&root, first_temp.path(), first);
+        assert!(
+            metadata.exists(),
+            "first launch reserved repository metadata"
+        );
+        let second = start_ready(&root, second_temp.path(), second);
+        assert!(first.wait_with_output().unwrap().status.success());
+        assert!(
+            metadata.exists(),
+            "second launch still holds repository metadata"
+        );
+        assert!(second.wait_with_output().unwrap().status.success());
+        assert!(
+            !metadata.exists(),
+            "last launch released repository metadata"
+        );
+        assert_eq!(std::fs::read_to_string(&published).unwrap(), "original");
+    }
+}
+
+fn start_ready(root: &Path, launcher_temp: &Path, request: &Value) -> std::process::Child {
+    let (mut child, mut bootstrap) = spawn(
+        runner(root)
+            .env("TMPDIR", launcher_temp)
+            .stdin(Stdio::piped()),
+    );
+    bootstrap.write_all(&frame(request)).unwrap();
+    drop(bootstrap);
+    let mut ready = [0; 5];
+    if child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .is_err()
+    {
+        panic!(
+            "launch did not reach ready: {:?}",
+            child.wait_with_output().unwrap()
+        );
+    }
+    assert_eq!(&ready, b"ready");
+    child
 }
 
 #[test]
