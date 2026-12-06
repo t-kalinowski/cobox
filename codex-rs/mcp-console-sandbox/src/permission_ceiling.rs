@@ -498,6 +498,11 @@ fn path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
     let mut current = path.clone();
     'resolve: loop {
         ensure!(paths.len() < 40, "too many symbolic links");
+        // The native mount arguments and Seatbelt parameters are UTF-8.
+        ensure!(
+            current.as_path().to_str().is_some(),
+            "resolved filesystem path is not UTF-8"
+        );
         paths.push(current.clone());
         let mut component = PathBuf::new();
         for part in current.as_path().components() {
@@ -530,6 +535,10 @@ fn path_aliases(path: &AbsolutePathBuf) -> Result<Vec<AbsolutePathBuf>> {
             continue 'resolve;
         }
         let canonical = resolve_existing_prefix(&current, /*links*/ 0)?;
+        ensure!(
+            canonical.as_path().to_str().is_some(),
+            "resolved filesystem path is not UTF-8"
+        );
         if !paths.contains(&canonical) {
             paths.push(canonical);
         }

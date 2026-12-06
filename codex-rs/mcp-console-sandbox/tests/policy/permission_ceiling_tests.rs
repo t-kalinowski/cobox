@@ -2,6 +2,51 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn filesystem_ceiling_rejects_non_utf8_aliases_with_the_field_index() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join(OsStr::from_bytes(b"native-\xff"));
+    // The link itself can carry native bytes even on a UTF-8 filesystem.
+    let alias = root.path().join("utf8-alias");
+    std::os::unix::fs::symlink(target, &alias).unwrap();
+    for field in ["deny", "deny_write"] {
+        let mut value = request(&["/bin/echo", "ready"]);
+        value["permission_ceiling"] = json!({"filesystem":{field:[alias]}});
+        let output = run(frame(&value), &[]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            message.contains(&format!("filesystem.{field}[0]")),
+            "{message}"
+        );
+        assert!(message.contains("UTF-8"), "{message}");
+        assert!(!message.contains("utf8-alias"), "{message}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sibling_write_ceilings_share_ancestor_rules_in_native_setup() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("group/".repeat(70));
+    std::fs::create_dir_all(&parent).unwrap();
+    let siblings = (0..192)
+        .map(|i| parent.join(format!("leaf-{i}")))
+        .collect::<Vec<_>>();
+    let mut value = request(&["/bin/echo", "ready"]);
+    value["permission_ceiling"] = json!({"filesystem":{"deny_write":siblings}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ready\n");
+}
+
+#[test]
 fn filesystem_denies_clamp_descendant_grants_and_unrestricted_profiles() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();

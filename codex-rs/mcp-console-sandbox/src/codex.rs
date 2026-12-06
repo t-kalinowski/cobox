@@ -236,6 +236,7 @@ pub async fn prepare(
                     .iter()
                     .map(|path| ("file-write*", path)),
             );
+        let mut pinned = std::collections::HashSet::new();
         for (index, (operations, path)) in restrictions.enumerate() {
             let key = format!("RUNNER_CEILING_DENY_{index}");
             profile.parameters.push((key.clone(), path.to_path_buf()));
@@ -243,6 +244,10 @@ pub async fn prepare(
                 "\n(deny {operations} (subpath (param \"{key}\")))\n"
             ));
             for (depth, ancestor) in path.as_path().ancestors().enumerate() {
+                if !pinned.insert(ancestor) {
+                    // A previous path has already protected the rest of this chain.
+                    break;
+                }
                 let key = format!("RUNNER_CEILING_ANCESTOR_{index}_{depth}");
                 profile
                     .parameters

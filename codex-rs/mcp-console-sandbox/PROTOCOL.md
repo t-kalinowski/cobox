@@ -98,6 +98,7 @@ process-wide Seatbelt restriction on compression and extent transfer through fil
 Unix resolves each link
 in either list, including links with missing targets. A link target can start with `..`. The runner
 rejects a parent component after a named component within the same link target.
+Every resolved spelling must be UTF-8 for the native mount or Seatbelt parameters.
 Path resolution errors identify the field and list index without printing the path.
 On Linux, both lists retain existing writable directory ancestors through launch.
 For a full denial under a writable bind, Linux masks the first missing
@@ -135,7 +136,9 @@ the ordinary proxy policy and the filter. Within the filter, an omitted or null
 `allow_only` adds no restriction, an empty list blocks every destination, and a matching
 `deny` always wins. The proxy uses its ordinary hostname pattern syntax for
 both lists.
-The policy matcher compares IPv6 literals by address. For a scoped pattern it
+The policy matcher compares IPv6 literals by address. In an IPv6 wildcard pattern,
+leading zeros in literal hextets are optional. The matcher checks both the
+compressed address and its eight unpadded hextets. For a scoped pattern it
 also compares the interface identifier, including its case. An unscoped rule
 matches that address on any interface. The pattern parser accepts `%25` as the
 zone delimiter inside brackets. HTTP and CONNECT transport do not support
