@@ -197,6 +197,10 @@ impl PermissionCeiling {
         if self.filesystem.deny.is_empty() && self.filesystem.deny_write.is_empty() {
             return Ok(ResolvedFilesystemCeiling::default());
         }
+        if filesystem.kind == FileSystemSandboxKind::Unrestricted {
+            // PermissionProfile discards the entries of an unrestricted policy.
+            filesystem.entries.clear();
+        }
         ensure!(
             self.filesystem.deny.is_empty()
                 || !filesystem
