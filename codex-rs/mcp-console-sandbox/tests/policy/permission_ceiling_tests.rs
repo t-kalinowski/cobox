@@ -62,6 +62,27 @@ fn unrestricted_ignores_discarded_grants_when_a_ceiling_is_present() {
     }
 }
 
+// Linux skips nonexistent bind sources. Seatbelt diagnoses the ordinary grant.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unmountable_ordinary_write_grant_keeps_its_native_behavior() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("regular-file");
+    std::fs::write(&file, "ordinary fixture").unwrap();
+    let mut value = request(&["/bin/echo", "ready"]);
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":file.join("absent")},"access":"write"}));
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "ordinary policy: {output:?}");
+    value["permission_ceiling"] =
+        json!({"filesystem":{"deny_write":[dir.path().join("separate")]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "capped policy: {output:?}");
+    assert_eq!(output.stdout, b"ready\n");
+}
+
 #[test]
 fn filesystem_denies_cover_symlink_grants_and_missing_descendants() {
     let directory = tempfile::tempdir().unwrap();
