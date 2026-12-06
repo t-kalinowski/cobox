@@ -2,6 +2,7 @@ use crate::config::NetworkDomainPermissions;
 use crate::config::NetworkMode;
 use crate::config::NetworkProxyConfig;
 use crate::config::NetworkUnixSocketPermissions;
+use crate::domain_matcher::normalize_pattern;
 use crate::mitm::MitmState;
 use crate::mitm::MitmUpstreamConfig;
 use crate::mitm_hook::MitmHookConfig;
@@ -138,13 +139,17 @@ pub fn validate_policy_against_constraints(
         validator(&candidate)
     }
 
+    fn domain_set(entries: &[String]) -> HashSet<String> {
+        entries
+            .iter()
+            .map(|entry| normalize_pattern(entry))
+            .collect()
+    }
+
     let enabled = config.enabled;
     let config_allowed_domains = config.allowed_domains().unwrap_or_default();
     let config_denied_domains = config.denied_domains().unwrap_or_default();
-    let denied_domain_overrides: HashSet<String> = config_denied_domains
-        .iter()
-        .map(|entry| entry.to_ascii_lowercase())
-        .collect();
+    let denied_domain_overrides = domain_set(&config_denied_domains);
     let config_allow_unix_sockets = config.allow_unix_sockets();
     validate_mitm_hook_config(config).map_err(invalid_mitm_hook_configuration)?;
     validate_non_global_wildcard_domain_patterns("network.denied_domains", &config_denied_domains)?;
@@ -250,15 +255,9 @@ pub fn validate_policy_against_constraints(
         validate_non_global_wildcard_domain_patterns("network.allowed_domains", allowed_domains)?;
         match constraints.allowlist_expansion_enabled {
             Some(true) => {
-                let required_set: HashSet<String> = allowed_domains
-                    .iter()
-                    .map(|entry| entry.to_ascii_lowercase())
-                    .collect();
+                let required_set = domain_set(allowed_domains);
                 validate(config_allowed_domains, |candidate| {
-                    let candidate_set: HashSet<String> = candidate
-                        .iter()
-                        .map(|entry| entry.to_ascii_lowercase())
-                        .collect();
+                    let candidate_set = domain_set(candidate);
                     let missing: Vec<String> = required_set
                         .iter()
                         .filter(|entry| {
@@ -279,15 +278,9 @@ pub fn validate_policy_against_constraints(
                 })?;
             }
             Some(false) => {
-                let required_set: HashSet<String> = allowed_domains
-                    .iter()
-                    .map(|entry| entry.to_ascii_lowercase())
-                    .collect();
+                let required_set = domain_set(allowed_domains);
                 validate(config_allowed_domains, |candidate| {
-                    let candidate_set: HashSet<String> = candidate
-                        .iter()
-                        .map(|entry| entry.to_ascii_lowercase())
-                        .collect();
+                    let candidate_set = domain_set(candidate);
                     let expected_set: HashSet<String> = required_set
                         .difference(&denied_domain_overrides)
                         .cloned()
@@ -335,17 +328,11 @@ pub fn validate_policy_against_constraints(
 
     if let Some(denied_domains) = &constraints.denied_domains {
         validate_non_global_wildcard_domain_patterns("network.denied_domains", denied_domains)?;
-        let required_set: HashSet<String> = denied_domains
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
+        let required_set = domain_set(denied_domains);
         match constraints.denylist_expansion_enabled {
             Some(false) => {
                 validate(config_denied_domains, move |candidate| {
-                    let candidate_set: HashSet<String> = candidate
-                        .iter()
-                        .map(|entry| entry.to_ascii_lowercase())
-                        .collect();
+                    let candidate_set = domain_set(candidate);
                     if candidate_set == required_set {
                         Ok(())
                     } else {
@@ -359,8 +346,7 @@ pub fn validate_policy_against_constraints(
             }
             Some(true) | None => {
                 validate(config_denied_domains, move |candidate| {
-                    let candidate_set: HashSet<String> =
-                        candidate.iter().map(|s| s.to_ascii_lowercase()).collect();
+                    let candidate_set = domain_set(candidate);
                     let missing: Vec<String> = required_set
                         .iter()
                         .filter(|entry| !candidate_set.contains(*entry))

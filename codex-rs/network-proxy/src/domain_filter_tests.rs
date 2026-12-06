@@ -18,7 +18,7 @@ fn filtered_state(
     let patterns = |names: &[&str]| {
         names
             .iter()
-            .map(|name| name.to_string())
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
     };
     config.set_allowed_domains(patterns(ordinary));
@@ -153,4 +153,50 @@ fn domain_filter_rejects_invalid_patterns_at_setup() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn managed_domain_rules_preserve_ipv6_zone_identity() {
+    let required = "[fe80::1%25LabA]".to_string();
+    for expansion in [None, Some(false), Some(true)] {
+        let constraints = NetworkProxyConstraints {
+            denied_domains: Some(vec![required.clone()]),
+            denylist_expansion_enabled: expansion,
+            ..Default::default()
+        };
+        let mut config = NetworkProxyConfig::default();
+        config.set_denied_domains(vec!["fe80:0:0:0:0:0:0:1%LabA".into()]);
+        validate_policy_against_constraints(&config, &constraints).unwrap();
+        config.set_denied_domains(vec!["[fe80::1%25laba]".into()]);
+        assert!(validate_policy_against_constraints(&config, &constraints).is_err());
+
+        let constraints = NetworkProxyConstraints {
+            allowed_domains: Some(vec![required.clone()]),
+            allowlist_expansion_enabled: expansion,
+            ..Default::default()
+        };
+        let mut config = NetworkProxyConfig::default();
+        config.set_allowed_domains(vec!["fe80:0:0:0:0:0:0:1%LabA".into()]);
+        validate_policy_against_constraints(&config, &constraints).unwrap();
+        config.set_allowed_domains(vec!["[fe80::1%25laba]".into()]);
+        assert!(validate_policy_against_constraints(&config, &constraints).is_err());
+    }
+}
+
+#[test]
+fn domain_filter_accepts_a_deny_only_unix_socket_map() -> Result<()> {
+    let mut proxy = RemoteNetworkProxyConfig::from_effective_config(&NetworkProxyConfig {
+        enabled: true,
+        allow_upstream_proxy: false,
+        ..NetworkProxyConfig::default()
+    })?;
+    proxy.unix_sockets = Some(serde_json::from_value(serde_json::json!({
+        "/example.sock": "deny"
+    }))?);
+    NetworkProxyState::from_remote_launch_config_with_domain_filter(
+        RemoteNetworkProxyLaunchConfig::new(proxy),
+        crate::Platform::native(),
+        NetworkProxyDomainFilter::compile(Some(&[]), &[])?,
+    )?;
+    Ok(())
 }

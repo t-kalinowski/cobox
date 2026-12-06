@@ -2,6 +2,7 @@ use crate::NetworkProxyDomainFilter;
 use crate::config::NetworkDomainPermission;
 use crate::config::NetworkMode;
 use crate::config::NetworkProxyConfig;
+use crate::config::NetworkUnixSocketPermission;
 use crate::config::ValidatedUnixSocketPath;
 use crate::credential_broker::CredentialBroker;
 use crate::domain_matcher::DomainPatternSet;
@@ -393,7 +394,10 @@ impl NetworkProxyState {
                         .proxy
                         .unix_sockets
                         .as_ref()
-                        .is_none_or(|sockets| sockets.entries.is_empty()),
+                        .is_none_or(|sockets| !sockets
+                            .entries
+                            .values()
+                            .any(|permission| *permission == NetworkUnixSocketPermission::Allow)),
                 "a domain-filtered sandbox permission ceiling cannot use host Unix sockets"
             );
         }

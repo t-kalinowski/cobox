@@ -156,7 +156,7 @@ pub(crate) fn unscoped_ip_literal(host: &str) -> Option<&str> {
     Some(ip)
 }
 
-fn normalize_pattern(pattern: &str) -> String {
+pub(crate) fn normalize_pattern(pattern: &str) -> String {
     let pattern = pattern.trim();
     if pattern == "*" {
         return "*".to_string();
