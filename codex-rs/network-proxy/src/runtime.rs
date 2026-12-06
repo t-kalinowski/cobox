@@ -6,6 +6,7 @@ use crate::config::NetworkUnixSocketPermission;
 use crate::config::ValidatedUnixSocketPath;
 use crate::credential_broker::CredentialBroker;
 use crate::domain_matcher::DomainPatternSet;
+use crate::domain_matcher::normalize_pattern;
 use crate::mitm::MitmState;
 use crate::mitm_hook::HookEvaluation;
 use crate::mitm_hook::MitmHooksByHost;
@@ -1300,12 +1301,9 @@ fn log_policy_changes(previous: &NetworkProxyConfig, next: &NetworkProxyConfig) 
 fn log_domain_list_changes(list_name: &str, previous: &[String], next: &[String]) {
     let previous_set: HashSet<String> = previous
         .iter()
-        .map(|entry| entry.to_ascii_lowercase())
+        .map(|entry| normalize_pattern(entry))
         .collect();
-    let next_set: HashSet<String> = next
-        .iter()
-        .map(|entry| entry.to_ascii_lowercase())
-        .collect();
+    let next_set: HashSet<String> = next.iter().map(|entry| normalize_pattern(entry)).collect();
 
     let added = next_set
         .difference(&previous_set)
@@ -1318,7 +1316,7 @@ fn log_domain_list_changes(list_name: &str, previous: &[String], next: &[String]
 
     let mut seen_next = HashSet::new();
     for entry in next {
-        let key = entry.to_ascii_lowercase();
+        let key = normalize_pattern(entry);
         if seen_next.insert(key.clone()) && added.contains(&key) {
             info!("config entry added to {list_name}: {entry}");
         }
@@ -1326,7 +1324,7 @@ fn log_domain_list_changes(list_name: &str, previous: &[String], next: &[String]
 
     let mut seen_previous = HashSet::new();
     for entry in previous {
-        let key = entry.to_ascii_lowercase();
+        let key = normalize_pattern(entry);
         if seen_previous.insert(key.clone()) && removed.contains(&key) {
             info!("config entry removed from {list_name}: {entry}");
         }

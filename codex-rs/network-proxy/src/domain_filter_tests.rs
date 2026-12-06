@@ -200,6 +200,50 @@ fn managed_allowlist_accepts_equivalent_bracketed_address_with_port() {
 }
 
 #[test]
+fn fixed_allowlist_accepts_a_normalized_deny_override() {
+    let mut config = NetworkProxyConfig::default();
+    config.set_allowed_domains(vec!["example.org".into()]);
+    config.set_denied_domains(vec!["example.org.".into()]);
+    let constraints = NetworkProxyConstraints {
+        allowed_domains: Some(vec!["example.org".into()]),
+        allowlist_expansion_enabled: Some(false),
+        ..Default::default()
+    };
+    validate_policy_against_constraints(&config, &constraints).unwrap();
+}
+
+#[tokio::test]
+async fn proxy_reconfiguration_logs_a_change_of_interface_name() -> Result<()> {
+    let output = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(output.reopen()?))
+        .finish();
+    let _capture = tracing::subscriber::set_default(subscriber);
+    let state = filtered_state(&["fe80::1%LabA"], None, &[])?;
+    let mut config = state.current_cfg().await?;
+    config.set_allowed_domains(vec!["fe80::1%laba".into()]);
+    state
+        .replace_config_state(build_config_state(
+            config,
+            NetworkProxyConstraints::default(),
+            crate::Platform::native(),
+        )?)
+        .await?;
+    let changes = std::fs::read_to_string(output.path())?;
+    assert!(
+        changes.contains("config entry added to allowlist: fe80::1%laba"),
+        "{changes}"
+    );
+    assert!(
+        changes.contains("config entry removed from allowlist: fe80::1%LabA"),
+        "{changes}"
+    );
+    Ok(())
+}
+
+#[test]
 fn domain_filter_accepts_a_deny_only_unix_socket_map() -> Result<()> {
     let mut proxy = RemoteNetworkProxyConfig::from_effective_config(&NetworkProxyConfig {
         enabled: true,

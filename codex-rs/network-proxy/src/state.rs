@@ -278,14 +278,14 @@ pub fn validate_policy_against_constraints(
                 })?;
             }
             Some(false) => {
-                let required_set = domain_set(allowed_domains);
+                let effective = |entries: &[String]| {
+                    let mut allowed = domain_set(entries);
+                    allowed.retain(|domain| !denied_domain_overrides.contains(domain));
+                    allowed
+                };
+                let required_set = effective(allowed_domains);
                 validate(config_allowed_domains, |candidate| {
-                    let candidate_set = domain_set(candidate);
-                    let expected_set: HashSet<String> = required_set
-                        .difference(&denied_domain_overrides)
-                        .cloned()
-                        .collect();
-                    if candidate_set == expected_set {
+                    if effective(candidate) == required_set {
                         Ok(())
                     } else {
                         Err(invalid_value(
