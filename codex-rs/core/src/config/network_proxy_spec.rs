@@ -20,6 +20,7 @@ use codex_network_proxy::host_and_port_from_network_addr;
 #[cfg(any(target_os = "windows", test))]
 use codex_network_proxy::managed_proxy_ports;
 use codex_network_proxy::normalize_host;
+use codex_network_proxy::normalize_pattern;
 use codex_network_proxy::validate_policy_against_constraints;
 use codex_protocol::models::PermissionProfile;
 use codex_utils_path_uri::Platform;
@@ -511,11 +512,12 @@ impl NetworkProxySpec {
     }
 
     fn merge_domain_lists(mut managed: Vec<String>, user_entries: &[String]) -> Vec<String> {
+        let mut patterns: HashSet<_> = managed
+            .iter()
+            .map(|entry| normalize_pattern(entry))
+            .collect();
         for entry in user_entries {
-            if !managed
-                .iter()
-                .any(|managed_entry| managed_entry.eq_ignore_ascii_case(entry))
-            {
+            if patterns.insert(normalize_pattern(entry)) {
                 managed.push(entry.clone());
             }
         }

@@ -156,7 +156,8 @@ pub(crate) fn unscoped_ip_literal(host: &str) -> Option<&str> {
     Some(ip)
 }
 
-pub(crate) fn normalize_pattern(pattern: &str) -> String {
+/// Canonical identity of a destination pattern, preserving wildcard prefixes and IPv6 zones.
+pub fn normalize_pattern(pattern: &str) -> String {
     let pattern = pattern.trim();
     if pattern == "*" {
         return "*".to_string();

@@ -720,6 +720,30 @@ fn requirements_denied_domains_are_a_baseline_for_default_mode() {
 }
 
 #[test]
+fn requirements_keep_distinct_ipv6_interface_names_in_the_denylist() {
+    let mut config = NetworkProxyConfig::default();
+    config.set_denied_domains(vec!["fe80::1%eth0".to_string()]);
+    let requirements = NetworkConstraints {
+        domains: Some(domain_permissions([(
+            "fe80::1%ETH0",
+            NetworkDomainPermissionToml::Deny,
+        )])),
+        ..Default::default()
+    };
+    let spec = NetworkProxySpec::from_config_and_constraints(
+        config,
+        Some(requirements),
+        &PermissionProfile::workspace_write(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        spec.config.denied_domains(),
+        Some(vec!["fe80::1%ETH0".to_string(), "fe80::1%eth0".to_string()])
+    );
+}
+
+#[test]
 fn requirements_denylist_expansion_keeps_user_entries_mutable() {
     let mut config = NetworkProxyConfig::default();
     config.set_denied_domains(vec!["blocked.example.com".to_string()]);
