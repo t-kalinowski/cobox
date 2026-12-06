@@ -43,8 +43,9 @@ fn full_ceiling_retains_writable_ancestors_of_a_denied_path() {
             "/bin/sh",
             "-ec",
             r#"
-            test "$(stat -c %m documents)" = "$PWD/documents"
-            test "$(stat -c %m documents/work)" = "$PWD/documents/work"
+            while IFS=' ' read -r id parent device root mount options; do
+                printf '%b\0' "$mount"
+            done </proc/self/mountinfo
             if cat documents/work/record 2>/dev/null; then exit 31; fi
             echo permitted > documents/work/notes
             "#,
@@ -59,6 +60,19 @@ fn full_ceiling_retains_writable_ancestors_of_a_denied_path() {
             json!({"filesystem":{"deny":[record],"deny_write":write_denied}});
         let output = run(frame(&value), &[]);
         assert!(output.status.success(), "{output:?}");
+        // The kernel lists each bind mount separately, even when its source
+        // and parent have the same device number. The shell decoded each
+        // mountinfo pathname and terminated it with a NUL.
+        for expected in [&documents, &work] {
+            assert!(
+                output
+                    .stdout
+                    .split(|byte| *byte == 0)
+                    .any(|mount| { mount == expected.as_os_str().as_encoded_bytes() }),
+                "missing ancestor mount: {}",
+                expected.display()
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(work.join("notes")).unwrap(),
             "permitted\n"
