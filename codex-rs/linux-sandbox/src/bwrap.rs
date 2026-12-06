@@ -738,6 +738,7 @@ fn create_filesystem_args(
         files: HashSet::new(),
         overlays: HashMap::new(),
         missing: BTreeSet::new(),
+        track_overlays: !unreadable_roots.is_empty() || !options.deny_write.is_empty(),
     };
     let mut bwrap_args = BwrapArgs {
         args,
@@ -962,6 +963,26 @@ fn create_filesystem_args(
             // Defer only the mount, after the same validation as an immediate mount.
             if deferred_read_only_subpaths.contains(&subpath) {
                 continue;
+            }
+            if (!options.ceiling_deny.is_empty() || !options.deny_write.is_empty())
+                && !subpath.exists()
+                && let Some(missing) = find_first_non_existent_component(&subpath)
+            {
+                // A full denial owns its missing mountpoint and cleanup lease.
+                // A read-only parent already prevents creating the carveout.
+                if options
+                    .ceiling_deny
+                    .iter()
+                    .any(|path| path.starts_with(&missing))
+                    || (!options.deny_write.is_empty()
+                        && missing.parent().is_some_and(|parent| {
+                            let destination = masks.destination(parent);
+                            masks.access_at(destination.as_deref().unwrap_or(parent))
+                                == Some(FileSystemAccessMode::Read)
+                        }))
+                {
+                    continue;
+                }
             }
             if options.deny_write.contains(&subpath)
                 && let Some(missing) = first_missing_ceiling_component(&subpath)
@@ -1569,9 +1590,9 @@ fn append_empty_file_bind_data_args(bwrap_args: &mut BwrapArgs, path: &Path) -> 
     Ok(())
 }
 
-fn append_empty_directory_args(bwrap_args: &mut BwrapArgs, path: &Path) {
+fn append_empty_directory_args(bwrap_args: &mut BwrapArgs, path: &Path, permissions: &str) {
     bwrap_args.args.push("--perms".to_string());
-    bwrap_args.args.push("555".to_string());
+    bwrap_args.args.push(permissions.to_string());
     bwrap_args.args.push("--tmpfs".to_string());
     bwrap_args.args.push(path_to_string(path));
     bwrap_args.args.push("--remount-ro".to_string());
@@ -1599,7 +1620,7 @@ fn append_missing_read_only_subpath_args(bwrap_args: &mut BwrapArgs, path: &Path
                 Err(error) => return Err(io::Error::from(error).into()),
             }
         }
-        append_empty_directory_args(bwrap_args, path);
+        append_empty_directory_args(bwrap_args, path, "555");
         bwrap_args
             .synthetic_mount_targets
             .push(SyntheticMountTarget::missing_empty_directory(path));
@@ -1642,7 +1663,7 @@ fn append_existing_empty_directory_args(
     path: &Path,
     metadata: &Metadata,
 ) {
-    append_empty_directory_args(bwrap_args, path);
+    append_empty_directory_args(bwrap_args, path, "555");
     bwrap_args
         .synthetic_mount_targets
         .push(SyntheticMountTarget::existing_empty_directory(
@@ -1658,6 +1679,7 @@ struct DenyMounts<'a> {
     files: HashSet<PathBuf>,
     overlays: HashMap<PathBuf, FileSystemAccessMode>,
     missing: BTreeSet<PathBuf>,
+    track_overlays: bool,
 }
 
 impl DenyMounts<'_> {
@@ -1707,7 +1729,7 @@ impl DenyMounts<'_> {
     }
 
     fn rebind(&mut self, root: &Path, access: FileSystemAccessMode) {
-        if self.ceiling.is_empty() {
+        if !self.track_overlays {
             return;
         }
         let destination = self.destination(root).unwrap_or_else(|| root.to_path_buf());
@@ -1718,20 +1740,33 @@ impl DenyMounts<'_> {
         self.overlays.insert(destination, access);
     }
 
+    fn overlay_at(&self, path: &Path) -> Option<(&Path, FileSystemAccessMode)> {
+        path.ancestors()
+            .find_map(|parent| self.overlays.get_key_value(parent))
+            .map(|(mount, access)| (mount.as_path(), *access))
+    }
+
+    fn access_at(&self, path: &Path) -> Option<FileSystemAccessMode> {
+        self.overlay_at(path).map(|(_, access)| access).or_else(|| {
+            path.ancestors()
+                .any(|p| self.read_mounts.contains(p))
+                .then_some(FileSystemAccessMode::Read)
+        })
+    }
+
     // A missing name has no host inode to bind. Use the final parent mount:
     // a writable bind can host a placeholder; a live read-only bind cannot.
     fn apply_missing(&self, args: &mut BwrapArgs) -> Result<()> {
         for path in &self.missing {
-            let mut parents = path.ancestors().skip(/*n*/ 1);
-            let access = parents
-                .clone()
-                .find_map(|p| self.overlays.get(p).copied())
-                .or_else(|| {
-                    parents
-                        .any(|p| self.read_mounts.contains(p))
-                        .then_some(FileSystemAccessMode::Read)
-                });
+            let access = path.parent().and_then(|parent| self.access_at(parent));
             match access {
+                Some(FileSystemAccessMode::Write)
+                    if path.file_name().is_some_and(is_protected_metadata_name) =>
+                {
+                    append_empty_directory_args(args, path, "000");
+                    args.synthetic_mount_targets
+                        .push(SyntheticMountTarget::missing_empty_directory(path));
+                }
                 Some(FileSystemAccessMode::Write) => {
                     args.args.extend(["--perms".to_owned(), "000".to_owned()]);
                     append_ceiling_file_bind_data_args(args, path)?;
@@ -1769,7 +1804,6 @@ fn append_unreadable_roots_args(
         .map(|root| (root, masks.destination(root)))
         .collect();
     ordered.sort_by_key(|(path, target)| path_depth(target.as_deref().unwrap_or(path)));
-    let mut masked_directories = HashSet::new();
     for (root, target) in ordered {
         // Check the logical path even when an earlier mount covers it. Masking
         // the current target of a writable symlink cannot protect its name.
@@ -1793,7 +1827,7 @@ fn append_unreadable_roots_args(
         // destination for any mount that still needs to be installed.
         let mut covered = false;
         for path in std::iter::once(root.as_path()).chain(target.as_deref()) {
-            let Some(mask) = path.ancestors().find(|p| masked_directories.contains(*p)) else {
+            let Some((mask, FileSystemAccessMode::Deny)) = masks.overlay_at(path) else {
                 continue;
             };
             covered = true;
@@ -1845,8 +1879,6 @@ fn append_unreadable_roots_args(
             append_existing_unreadable_path_args(bwrap_args, destination, allowed_write_paths)?;
             if root.is_dir() {
                 masks.rebind(destination, FileSystemAccessMode::Deny);
-                masked_directories.insert(root.clone());
-                masked_directories.extend(target);
             }
         } else if let Some(missing) = find_first_non_existent_component(root)
             && is_within_allowed_write_paths(&missing, allowed_write_paths)

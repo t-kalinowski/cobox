@@ -54,7 +54,14 @@ fn ordinary_and_capped_launches_share_workspace_metadata() {
         ]);
     let mut capped = ordinary.clone();
     capped["permission_ceiling"] = json!({"filesystem":{"deny_write":[published]}});
-    for (first, second) in [(&ordinary, &capped), (&capped, &ordinary)] {
+    let mut denied_metadata = ordinary.clone();
+    denied_metadata["permission_ceiling"] = json!({"filesystem":{"deny":[metadata]}});
+    for (first, second) in [
+        (&ordinary, &capped),
+        (&capped, &ordinary),
+        (&ordinary, &denied_metadata),
+        (&denied_metadata, &ordinary),
+    ] {
         let first = start_ready(&root, first_temp.path(), first);
         assert!(
             metadata.exists(),
@@ -72,6 +79,38 @@ fn ordinary_and_capped_launches_share_workspace_metadata() {
             "last launch released repository metadata"
         );
         assert_eq!(std::fs::read_to_string(&published).unwrap(), "original");
+    }
+}
+
+#[test]
+fn ordinary_and_capped_launches_share_a_missing_file_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first_temp = tempfile::tempdir().unwrap();
+    let second_temp = tempfile::tempdir().unwrap();
+    let first_missing = root.join("future");
+    let requested = first_missing.join("record");
+    let mut capped = fixture("ready-stdin", &[]);
+    capped["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":root},"access":"write"}));
+    let mut ordinary = capped.clone();
+    ordinary["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":requested},"access":"read"}));
+    capped["permission_ceiling"] = json!({"filesystem":{"deny":[requested]}});
+    for (first_request, second_request) in [(&ordinary, &capped), (&capped, &ordinary)] {
+        let first = start_ready(&root, first_temp.path(), first_request);
+        let second = start_ready(&root, second_temp.path(), second_request);
+        assert!(first.wait_with_output().unwrap().status.success());
+        assert!(
+            first_missing.is_file(),
+            "second launch still holds the file"
+        );
+        assert!(second.wait_with_output().unwrap().status.success());
+        assert!(!first_missing.exists(), "last launch released the file");
     }
 }
 
@@ -515,5 +554,99 @@ fn write_ceiling_does_not_grant_reads_below_ordinary_denies() {
     assert_eq!(
         std::fs::read_to_string(root.join("public")).unwrap(),
         "permitted\n"
+    );
+}
+
+#[test]
+fn write_capped_workspace_keeps_a_missing_read_only_carveout_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("record"), "present").unwrap();
+    std::fs::write(root.join("hidden"), "private").unwrap();
+    let mut value = request(&[
+        "/bin/sh",
+        "-ec",
+        "test ! -e future; test ! -r hidden; cat record",
+    ]);
+    value["cwd"] = json!(root);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":root},"access":"write"}),
+            json!({"path":{"type":"path","path":root.join("future/child")},"access":"read"}),
+            json!({"path":{"type":"path","path":root.join("hidden")},"access":"deny"}),
+        ]);
+    value["permission_ceiling"] = json!({"filesystem":{"deny_write":[root]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"present");
+    assert!(!root.join("future").exists());
+}
+
+#[test]
+fn full_ceiling_on_missing_workspace_metadata_allows_an_unrelated_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let metadata = root.join(".git");
+    let mut value = request(&["/bin/sh", "-ec", "test ! -r .git; echo ready > notes"]);
+    value["cwd"] = json!(root);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":root},"access":"write"}));
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[metadata]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes")).unwrap(),
+        "ready\n"
+    );
+    assert!(
+        !metadata.exists(),
+        "the missing metadata mountpoint was released"
+    );
+}
+
+#[test]
+fn full_ceiling_reuses_a_directory_mask_after_a_sibling_grant_reopens() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let private = work.join("private");
+    let reopened = private.join("output");
+    let alias = root.join("archive");
+    std::fs::create_dir_all(&reopened).unwrap();
+    std::fs::write(private.join("record"), "hidden").unwrap();
+    std::fs::write(reopened.join("record"), "hidden").unwrap();
+    std::os::unix::fs::symlink(&private, &alias).unwrap();
+    let mut value = request(&[
+        "/bin/sh",
+        "-ec",
+        r#"
+        test ! -e archive/record
+        test ! -r archive/output/record
+        echo ready > work/private/output/notes
+    "#,
+    ]);
+    value["cwd"] = json!(root);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"path":{"type":"path","path":work},"access":"write"}),
+            json!({"path":{"type":"path","path":private},"access":"deny"}),
+            json!({"path":{"type":"path","path":reopened},"access":"write"}),
+        ]);
+    value["permission_ceiling"] =
+        json!({"filesystem":{"deny":[alias.join("record"), alias.join("output/record")]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(reopened.join("notes")).unwrap(),
+        "ready\n"
     );
 }
