@@ -326,6 +326,9 @@ pub async fn prepare(
         })?;
         let mut command = Command::new(&native.command[0]);
         command.args(["--target-setup-fd", &setup_fd.to_string()]);
+        for path in &filesystem_ceiling.deny {
+            command.arg("--ceiling-deny").arg(path.as_path());
+        }
         for path in &filesystem_ceiling.deny_write {
             command.arg("--deny-write").arg(path.as_path());
         }

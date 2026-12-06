@@ -71,6 +71,8 @@ pub(crate) const WSLG_DISTRO_ROOT: &str = "/mnt/wslg/distro";
 /// Options that control how bubblewrap is invoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BwrapOptions<'a> {
+    /// Full ceiling denials are also ordinary deny entries in the filesystem policy.
+    pub ceiling_deny: &'a [PathBuf],
     /// Subtract writes from ordinary mounts without adding any readable root.
     pub deny_write: &'a [PathBuf],
     /// Whether to mount a fresh `/proc`; disabled by `--no-proc` or mount fallback.
@@ -97,6 +99,7 @@ pub(crate) struct BwrapOptions<'a> {
 impl Default for BwrapOptions<'_> {
     fn default() -> Self {
         Self {
+            ceiling_deny: &[],
             deny_write: &[],
             mount_proc: true,
             inherit_pid_namespace: false,
@@ -271,6 +274,7 @@ pub(crate) fn create_bwrap_command_args(
     // need concrete bwrap masks for the matches expanded below.
     if file_system_sandbox_policy.has_full_disk_write_access()
         && unreadable_globs.is_empty()
+        && options.ceiling_deny.is_empty()
         && options.deny_write.is_empty()
     {
         return if options.network_mode == BwrapNetworkMode::FullAccess
@@ -348,6 +352,18 @@ fn create_bwrap_flags(
     command_cwd: &Path,
     options: BwrapOptions<'_>,
 ) -> Result<BwrapArgs> {
+    // A fresh procfs is mounted after the filesystem masks and is also used
+    // by namespace setup. A host path mask cannot constrain that mount.
+    let procfs = Path::new("/proc");
+    if options
+        .ceiling_deny
+        .iter()
+        .any(|path| path.starts_with(procfs) || procfs.starts_with(path))
+    {
+        return Err(CodexErr::Fatal(
+            "filesystem.deny cannot cover the Linux /proc mount or its contents".to_owned(),
+        ));
+    }
     if options.mask_wslg_distro {
         for path in options.deny_write {
             crate::wslg::ensure_supported_path(path).map_err(|_| {
@@ -487,6 +503,27 @@ fn create_filesystem_args(
         allowed_write_paths.push(root.to_path_buf());
         if let Some(target) = canonical_target_if_symlinked_path(root) {
             allowed_write_paths.push(target);
+        }
+    }
+    let dev = Path::new("/dev");
+    let shm = Path::new("/dev/shm");
+    // The synthetic device tree is distinct from the host. A full denial
+    // below a device directory can pin host parents only if that directory
+    // is itself a host mount. Binding "/" also restores the host /dev/shm.
+    for path in options.ceiling_deny {
+        if let Some(child) = path
+            .ancestors()
+            .skip(/*n*/ 1)
+            .find(|parent| parent.parent() == Some(dev))
+            && !allowed_write_paths.iter().any(|root| {
+                root == dev
+                    || root == child
+                    || (root == Path::new("/") && child == shm && shm.is_dir())
+            })
+        {
+            return Err(CodexErr::Fatal(
+                "filesystem.deny requires a mounted directory beneath /dev for nested paths on Linux".to_owned(),
+            ));
         }
     }
     // A write ceiling only subtracts from actual writable mounts. Adding ordinary
@@ -732,6 +769,7 @@ fn create_filesystem_args(
         &masks_before_writable_binds,
         &allowed_write_paths,
         &grant_modes,
+        options.ceiling_deny,
     )?;
 
     for writable_root in &sorted_writable_roots {
@@ -781,10 +819,18 @@ fn create_filesystem_args(
             // and read-only carveouts are reapplied to this root.
             if !write_denied {
                 let mut parents = BTreeSet::new();
-                for path in options.deny_write {
+                for path in options.ceiling_deny.iter().chain(options.deny_write) {
                     for parent in path.ancestors().skip(/*n*/ 1).take_while(|parent| {
                         *parent != mount_root && parent.starts_with(mount_root)
                     }) {
+                        // The root bind just installed a minimal /dev and a separate
+                        // /dev/shm mount. Other explicit device binds run later.
+                        if mount_root == Path::new("/")
+                            && parent.starts_with(dev)
+                            && (parent == shm || !parent.starts_with(shm))
+                        {
+                            continue;
+                        }
                         if parent.is_dir()
                             && file_system_sandbox_policy.can_write_local_path_with_cwd(parent, cwd)
                         {
@@ -906,6 +952,7 @@ fn create_filesystem_args(
             &nested_unreadable_roots,
             &allowed_write_paths,
             &grant_modes,
+            options.ceiling_deny,
         )?;
     }
 
@@ -914,6 +961,7 @@ fn create_filesystem_args(
         &masks_after_writable_binds,
         &allowed_write_paths,
         &grant_modes,
+        options.ceiling_deny,
     )?;
 
     if options.mask_wslg_distro
@@ -1518,6 +1566,7 @@ fn append_unreadable_roots_args(
     roots: &[PathBuf],
     allowed_write_paths: &[PathBuf],
     grant_modes: &HashMap<PathBuf, FileSystemAccessMode>,
+    ceiling_deny: &[PathBuf],
 ) -> Result<()> {
     // A shallow alias may point below a deeper mask, or vice versa. Mount by
     // physical depth so the containing directory is handled before its child.
@@ -1531,6 +1580,11 @@ fn append_unreadable_roots_args(
         // Check the logical path even when an earlier mount covers it. Masking
         // the current target of a writable symlink cannot protect its name.
         if let Some(symlink) = first_writable_symlink_component_in_path(root, allowed_write_paths) {
+            if ceiling_deny.contains(root) {
+                return Err(CodexErr::Fatal(
+                    "filesystem.deny cannot cross a writable symbolic link on Linux".to_owned(),
+                ));
+            }
             return Err(CodexErr::Fatal(format!(
                 "cannot enforce sandbox deny-read path {} because it crosses writable symlink {}",
                 root.display(),

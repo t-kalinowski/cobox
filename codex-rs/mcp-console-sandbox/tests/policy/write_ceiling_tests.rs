@@ -30,6 +30,130 @@ fn write_ceiling_retains_the_directory_containing_a_protected_file() {
 }
 
 #[test]
+fn full_ceiling_retains_writable_ancestors_of_a_denied_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let documents = root.join("documents");
+    let work = documents.join("work");
+    let record = work.join("record");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(&record, "fixture").unwrap();
+    for write_denied in [json!([]), json!([record])] {
+        let mut value = request(&[
+            "/bin/sh",
+            "-ec",
+            r#"
+            test "$(stat -c %m documents)" = "$PWD/documents"
+            test "$(stat -c %m documents/work)" = "$PWD/documents/work"
+            if cat documents/work/record 2>/dev/null; then exit 31; fi
+            echo permitted > documents/work/notes
+            "#,
+        ]);
+        value["cwd"] = json!(root);
+        value["network"] = json!("enabled");
+        value["filesystem"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":{"type":"path","path":root},"access":"write"}));
+        value["permission_ceiling"] =
+            json!({"filesystem":{"deny":[record],"deny_write":write_denied}});
+        let output = run(frame(&value), &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(work.join("notes")).unwrap(),
+            "permitted\n"
+        );
+    }
+}
+
+#[test]
+fn full_ceiling_reports_a_writable_symlink_without_disclosing_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let target = root.join("target");
+    let alias = root.join("private-link-name");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(target, &alias).unwrap();
+    let mut value = request(&["/bin/echo", "target started"]);
+    value["network"] = json!("enabled");
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":root},"access":"write"}));
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[alias.join("document")]}});
+    let output = run(frame(&value), &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("filesystem.deny cannot cross a writable symbolic link"),
+        "{output:?}"
+    );
+    assert!(!stderr.contains("private-link-name"), "{output:?}");
+}
+
+#[test]
+fn full_ceiling_rejects_linux_procfs_before_target_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("process-metadata");
+    std::os::unix::fs::symlink("/proc", &alias).unwrap();
+    for path in [
+        Path::new("/"),
+        Path::new("/proc"),
+        Path::new("/proc/version"),
+        &alias.join("version"),
+    ] {
+        let mut value = request(&["/bin/echo", "target started"]);
+        value["network"] = json!("enabled");
+        value["permission_ceiling"] = json!({"filesystem":{"deny":[path]}});
+        let output = run(frame(&value), &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("filesystem.deny cannot cover the Linux /proc mount"),
+            "{output:?}"
+        );
+        assert!(
+            !stderr.contains("process-metadata") && !stderr.contains("/proc/version"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn full_ceiling_uses_only_granted_mounts_under_the_linux_device_tree() {
+    let mut value = request(&["/bin/echo", "target started"]);
+    value["network"] = json!("enabled");
+    value["permission_ceiling"] = json!({"filesystem":{"deny":["/dev/zero"]}});
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"target started\n");
+
+    let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+    let record = dir.path().join("record");
+    std::fs::write(&record, "fixture").unwrap();
+    value["permission_ceiling"] = json!({"filesystem":{"deny":[record]}});
+    let output = run(frame(&value), &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("filesystem.deny requires a mounted directory beneath /dev"),
+        "{output:?}"
+    );
+    assert!(!stderr.contains("record"), "{output:?}");
+
+    value["filesystem"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":{"type":"path","path":"/dev/shm"},"access":"write"}));
+    let output = run(frame(&value), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"target started\n");
+}
+
+#[test]
 fn write_ceiling_preserves_reads_and_subtracts_nested_writes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

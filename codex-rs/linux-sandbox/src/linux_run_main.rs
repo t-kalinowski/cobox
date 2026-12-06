@@ -140,7 +140,11 @@ pub struct LinuxSandboxCommand {
     #[arg(long = "stdin-fd", hide = true)]
     pub stdin_fd: Option<libc::c_int>,
 
-    /// Subtractive path restrictions selected by the native runner.
+    /// Full ceiling denials whose containing directories must stay in place.
+    #[arg(long = "ceiling-deny", hide = true, requires = "target_setup_fd")]
+    pub ceiling_deny: Vec<PathBuf>,
+
+    /// Subtractive write restrictions selected by the native runner.
     #[arg(long = "deny-write", hide = true, requires = "target_setup_fd")]
     pub deny_write: Vec<PathBuf>,
 
@@ -193,6 +197,7 @@ pub(crate) fn run_main_with_target_setup(
         verify_fd_mounts,
         stdin_fd,
         target_setup_fd,
+        ceiling_deny,
         deny_write,
         no_proc,
         inherit_pid_namespace,
@@ -353,9 +358,11 @@ pub(crate) fn run_main_with_target_setup(
         } else {
             (None, Vec::new())
         };
-        let restricted_filesystem =
-            !file_system_sandbox_policy.has_full_disk_write_access() || !deny_write.is_empty();
+        let restricted_filesystem = !file_system_sandbox_policy.has_full_disk_write_access()
+            || !ceiling_deny.is_empty()
+            || !deny_write.is_empty();
         let options = BwrapOptions {
+            ceiling_deny: &ceiling_deny,
             deny_write: &deny_write,
             mount_proc: !no_proc && !inherit_pid_namespace,
             inherit_pid_namespace,
@@ -616,6 +623,7 @@ fn build_preflight_bwrap_argv(options: BwrapOptions<'_>) -> CodexResult<crate::b
         BwrapOptions {
             mount_proc: true,
             // The alias check must see the same WSL masks as the main sandbox.
+            ceiling_deny: &[],
             deny_write: &[],
             ..options
         },
