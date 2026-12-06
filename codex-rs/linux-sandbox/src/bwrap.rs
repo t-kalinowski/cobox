@@ -30,7 +30,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::linux_run_main::MountRegistry;
-use crate::linux_run_main::create_synthetic_mount_registry;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::permissions::is_protected_metadata_name;
@@ -159,8 +158,6 @@ impl FileIdentity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntheticMountTargetKind {
-    /// Reserved under the per-user registry lock. Only its owner may unlink it.
-    CeilingFile,
     EmptyFile,
     EmptyDirectory,
 }
@@ -192,14 +189,6 @@ impl ProtectedCreateTarget {
 }
 
 impl SyntheticMountTarget {
-    pub(crate) fn ceiling_file(path: &Path) -> Self {
-        Self {
-            path: path.to_owned(),
-            kind: SyntheticMountTargetKind::CeilingFile,
-            pre_existing_path: None,
-        }
-    }
-
     pub(crate) fn missing(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
@@ -250,7 +239,6 @@ impl SyntheticMountTarget {
 
     pub(crate) fn should_remove_after_bwrap(&self, metadata: &Metadata) -> bool {
         match self.kind {
-            SyntheticMountTargetKind::CeilingFile => return false, // The registry owns its lease.
             SyntheticMountTargetKind::EmptyFile => {
                 if !metadata.file_type().is_file() || metadata.len() != 0 {
                     return false;
@@ -966,7 +954,7 @@ fn create_filesystem_args(
             }
             if (!options.ceiling_deny.is_empty() || !options.deny_write.is_empty())
                 && !subpath.exists()
-                && let Some(missing) = find_first_non_existent_component(&subpath)
+                && let Some(missing) = first_missing_mount_component(&subpath)
             {
                 // A full denial owns its missing mountpoint and cleanup lease.
                 // A read-only parent already prevents creating the carveout.
@@ -985,11 +973,11 @@ fn create_filesystem_args(
                 }
             }
             if options.deny_write.contains(&subpath)
-                && let Some(missing) = first_missing_ceiling_component(&subpath)
+                && let Some(missing) = first_missing_mount_component(&subpath)
                 && !missing.file_name().is_some_and(is_protected_metadata_name)
                 && is_within_allowed_write_paths(&missing, &allowed_write_paths)
             {
-                append_ceiling_file_bind_data_args(&mut bwrap_args, &missing)?;
+                append_missing_empty_file_bind_data_args(&mut bwrap_args, &missing)?;
                 masks.rebind(&missing, FileSystemAccessMode::Read);
                 continue;
             }
@@ -1007,7 +995,8 @@ fn create_filesystem_args(
         // Protect the registry only where a writable bind exposes it. Apply
         // this before deny masks so a denied parent stays hidden, rather than
         // trying to recreate the registry beneath an already read-only tmpfs.
-        for registry in MountRegistry::current().reserved_paths() {
+        let registries = MountRegistry::current();
+        for registry in registries.reserved_paths() {
             let mount = if registry.starts_with(mount_root) {
                 registry
             } else if mount_root.starts_with(registry) {
@@ -1015,8 +1004,8 @@ fn create_filesystem_args(
             } else {
                 continue;
             };
+            registries.reserve(registry)?;
             masks.rebind(mount, FileSystemAccessMode::Read);
-            create_synthetic_mount_registry(registry)?;
             bwrap_args.args.extend([
                 "--ro-bind".to_string(),
                 path_to_string(mount),
@@ -1561,11 +1550,9 @@ fn append_read_only_subpath_args(
         return Ok(());
     }
 
-    if !subpath.exists() {
-        if let Some(first_missing_component) = find_first_non_existent_component(subpath)
-            && is_within_allowed_write_paths(&first_missing_component, allowed_write_paths)
-        {
-            append_missing_read_only_subpath_args(bwrap_args, &first_missing_component)?;
+    if let Some(missing) = first_missing_mount_component(subpath) {
+        if is_within_allowed_write_paths(&missing, allowed_write_paths) {
+            append_missing_read_only_subpath_args(bwrap_args, &missing)?;
         }
         return Ok(());
     }
@@ -1628,14 +1615,6 @@ fn append_missing_read_only_subpath_args(bwrap_args: &mut BwrapArgs, path: &Path
     }
 
     append_missing_empty_file_bind_data_args(bwrap_args, path)
-}
-
-fn append_ceiling_file_bind_data_args(bwrap_args: &mut BwrapArgs, path: &Path) -> Result<()> {
-    append_empty_file_bind_data_args(bwrap_args, path)?;
-    bwrap_args
-        .synthetic_mount_targets
-        .push(SyntheticMountTarget::ceiling_file(path));
-    Ok(())
 }
 
 fn append_missing_empty_file_bind_data_args(bwrap_args: &mut BwrapArgs, path: &Path) -> Result<()> {
@@ -1769,7 +1748,7 @@ impl DenyMounts<'_> {
                 }
                 Some(FileSystemAccessMode::Write) => {
                     args.args.extend(["--perms".to_owned(), "000".to_owned()]);
-                    append_ceiling_file_bind_data_args(args, path)?;
+                    append_missing_empty_file_bind_data_args(args, path)?;
                 }
                 Some(FileSystemAccessMode::Read) => {
                     return Err(CodexErr::Fatal(
@@ -1853,7 +1832,7 @@ fn append_unreadable_roots_args(
             root
         };
         if masks.ceiling.contains(root)
-            && let Some(missing) = first_missing_ceiling_component(root)
+            && let Some(missing) = first_missing_mount_component(root)
         {
             if missing.is_symlink() {
                 return Err(CodexErr::Fatal(
@@ -1880,7 +1859,7 @@ fn append_unreadable_roots_args(
             if root.is_dir() {
                 masks.rebind(destination, FileSystemAccessMode::Deny);
             }
-        } else if let Some(missing) = find_first_non_existent_component(root)
+        } else if let Some(missing) = first_missing_mount_component(root)
             && is_within_allowed_write_paths(&missing, allowed_write_paths)
         {
             append_missing_empty_file_bind_data_args(bwrap_args, &missing)?;
@@ -1930,10 +1909,14 @@ fn append_existing_unreadable_path_args(
 
     bwrap_args.args.push("--perms".to_string());
     bwrap_args.args.push("000".to_string());
-    append_empty_file_bind_data_args(bwrap_args, unreadable_root)
+    if crate::is_active_file_mount_placeholder(unreadable_root) {
+        append_missing_empty_file_bind_data_args(bwrap_args, unreadable_root)
+    } else {
+        append_empty_file_bind_data_args(bwrap_args, unreadable_root)
+    }
 }
 
-fn first_missing_ceiling_component(path: &Path) -> Option<PathBuf> {
+fn first_missing_mount_component(path: &Path) -> Option<PathBuf> {
     let missing = find_first_non_existent_component(path);
     let existing = match &missing {
         Some(name) => name.parent()?,

@@ -102,14 +102,22 @@ Every resolved spelling must be UTF-8 for the native mount or Seatbelt parameter
 Path resolution errors identify the field and list index without printing the path.
 On Linux, both lists retain existing writable directory ancestors through launch.
 For a full denial under a writable bind, Linux masks the first missing
-component with an unreadable placeholder. Concurrent launches share that
-temporary file until the last one exits. Launchers with the same effective
-user and host mount namespace use one lease registry under the system `/tmp`,
-even when their own `TMPDIR` settings differ. The registry directory must be
-owned by that user and must not permit other users to write. The launcher
-creates it when recording ownership or protecting the directory against a
-writable bind. A scoped filesystem with either
-ceiling finishes its private root read-only. Its writable bind mounts retain
+component with an unreadable placeholder. Ordinary and capped launches share
+a temporary file by device and inode. Launchers with the same effective
+user and host mount namespace use one registry under the system `/tmp`, even
+with different `TMPDIR` settings or PID namespaces. Each launch holds its own
+file lock. The last owner claims the entry in a protected per-user directory
+and verifies its identity before deleting it. The runner uses `/var/tmp` for
+cleanup when it provides a different, writable system filesystem. A writable
+grant exposing either staging location must allow its per-user name to be
+mounted read-only. If neither location can accept an atomic move, the runner
+leaves the placeholder in place and writes a warning to stderr. If it cannot return a changed entry to its original
+name without replacing another entry, the warning identifies the retained
+entry in the protected directory. The registry must be owned by the effective
+user and must not permit other users to write. The launcher creates it when
+recording ownership or protecting it against a writable bind.
+
+A scoped filesystem with either ceiling finishes its private root read-only. Its writable bind mounts retain
 their ordinary permissions. A missing name on a live read-only host bind, a missing device name without a supporting mount, and a dangling link
 selected for masking are setup errors.
 Neither list can cover `/proc`, any path beneath it, or the filesystem root.

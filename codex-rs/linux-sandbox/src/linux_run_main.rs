@@ -5,6 +5,7 @@ use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -52,31 +53,125 @@ const FORWARDED_SIGNALS: &[libc::c_int] =
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const SYNTHETIC_MOUNT_MARKER_SYNTHETIC: &[u8] = b"synthetic\n";
 const SYNTHETIC_MOUNT_MARKER_EXISTING: &[u8] = b"existing\n";
-const PROTECTED_CREATE_MARKER: &[u8] = b"protected-create\n";
 
 #[derive(Debug)]
 struct SyntheticMountTargetRegistration {
     target: crate::bwrap::SyntheticMountTarget,
-    marker_file: PathBuf,
+    marker: MountLeaseMarker,
     marker_dir: PathBuf,
-    ceiling_file: Option<CeilingFileLease>,
+    file: Option<MountFileLease>,
 }
 
 /// Keep both identities live until cleanup. The registry marker holds the
 /// device/inode pair so another process can share this exact placeholder.
 #[derive(Debug)]
-struct CeilingFileLease {
+struct MountFileLease {
     _parent: File,
-    _file: File,
+    file: File,
     destination: PathBuf,
-    identity: crate::bwrap::FileIdentity,
+}
+
+impl MountFileLease {
+    fn matches(pinned: &fs::Metadata, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|entry| {
+            entry.is_file()
+                && entry.len() == 0
+                && pinned.dev() == entry.dev()
+                && pinned.ino() == entry.ino()
+        })
+    }
+
+    /// Claim the name into a directory that is read-only in writable sandbox
+    /// mounts. Only unlink there, after checking the claimed inode itself.
+    fn retire(&self, marker: &Path) {
+        use rustix::fs::CWD;
+        use rustix::fs::RenameFlags;
+        use rustix::fs::renameat_with;
+        let Ok(pinned) = self.file.metadata() else {
+            eprintln!(
+                "sandbox retained a temporary mountpoint: its identity could not be verified"
+            );
+            return;
+        };
+        if !Self::matches(&pinned, &self.destination) {
+            return;
+        }
+        let registry = MountRegistry::current();
+        let Some(name) = marker.file_name() else {
+            unreachable!("registry lease has a filename")
+        };
+        let slot_name = format!("retired-{}", name.to_string_lossy());
+        for root in std::iter::once(registry.shared.as_path()).chain(registry.alternate.as_deref())
+        {
+            if !root
+                .parent()
+                .is_some_and(|parent| fs::metadata(parent).is_ok_and(|m| m.dev() == pinned.dev()))
+            {
+                continue;
+            }
+            let Ok(directory) = open_mount_registry(root) else {
+                continue;
+            };
+            let slot =
+                PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(&slot_name);
+            match renameat_with(CWD, &self.destination, CWD, &slot, RenameFlags::NOREPLACE) {
+                Ok(()) => {
+                    if Self::matches(&pinned, &slot) {
+                        if fs::remove_file(&slot).is_err() {
+                            eprintln!(
+                                "sandbox retained a temporary mountpoint at {}",
+                                root.join(&slot_name).display()
+                            );
+                        }
+                    } else if renameat_with(
+                        CWD,
+                        &slot,
+                        CWD,
+                        &self.destination,
+                        RenameFlags::NOREPLACE,
+                    )
+                    .is_err()
+                    {
+                        eprintln!(
+                            "sandbox retained a changed host entry at {}",
+                            root.join(&slot_name).display()
+                        );
+                    }
+                    return;
+                }
+                Err(rustix::io::Errno::NOENT) => return,
+                Err(_) => continue,
+            }
+        }
+        eprintln!(
+            "sandbox retained a temporary mountpoint: no protected same-mount cleanup location was available"
+        );
+    }
 }
 
 #[derive(Debug)]
 struct ProtectedCreateTargetRegistration {
     target: crate::bwrap::ProtectedCreateTarget,
-    marker_file: PathBuf,
+    marker: MountLeaseMarker,
     marker_dir: PathBuf,
+}
+
+/// The file lock follows its open file description even across PID namespaces.
+#[derive(Debug)]
+struct MountLeaseMarker {
+    path: PathBuf,
+    lock: File,
+}
+
+impl MountLeaseMarker {
+    fn new(directory: &Path) -> std::io::Result<Self> {
+        let marker = tempfile::Builder::new()
+            .prefix("lease-")
+            .tempfile_in(directory)?;
+        marker.as_file().lock()?;
+        let (lock, path) = marker.keep()?;
+        Ok(Self { path, lock })
+    }
 }
 
 struct ProtectedCreateMonitor {
@@ -1050,8 +1145,8 @@ fn wait_for_bwrap_child(pid: libc::pid_t) -> libc::c_int {
     }
 }
 
-fn ceiling_file_marker(metadata: &fs::Metadata) -> String {
-    format!("ceiling-file {}:{}\n", metadata.dev(), metadata.ino())
+fn mount_file_marker(metadata: &fs::Metadata) -> String {
+    format!("file {}:{}\n", metadata.dev(), metadata.ino())
 }
 
 /// Whether this empty file is a temporary mountpoint held by a running launch.
@@ -1067,18 +1162,13 @@ pub fn is_active_file_mount_placeholder(path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok_and(|metadata| {
             metadata.is_file()
                 && metadata.len() == 0
-                && ceiling_file_has_owner(&marker_dir, &ceiling_file_marker(&metadata))
+                && marker_dir_has_owner(&marker_dir, Some(mount_file_marker(&metadata).as_bytes()))
+                    .unwrap_or_else(|error| panic!("failed to read mount lease: {error}"))
         })
     })
 }
 
-fn ceiling_file_has_owner(marker_dir: &Path, marker: &str) -> bool {
-    synthetic_mount_marker_dir_has_active_process_matching(marker_dir, |path| {
-        fs::read(path).is_ok_and(|contents| contents == marker.as_bytes())
-    })
-}
-
-fn open_ceiling_parent(path: &Path) -> std::io::Result<File> {
+fn open_mount_parent(path: &Path) -> std::io::Result<File> {
     use rustix::fs::Mode;
     use rustix::fs::OFlags;
 
@@ -1107,11 +1197,11 @@ fn open_ceiling_parent(path: &Path) -> std::io::Result<File> {
 
 /// Called with the registry locked, before bubblewrap can create the target.
 /// Record the identity at creation so a genuine file never inherits its lease.
-fn reserve_ceiling_file(
+fn reserve_mount_file(
     path: &Path,
     marker_dir: &Path,
-) -> std::io::Result<(Vec<u8>, Option<CeilingFileLease>)> {
-    let directory = open_ceiling_parent(path)?;
+) -> std::io::Result<(Vec<u8>, Option<MountFileLease>)> {
+    let directory = open_mount_parent(path)?;
     let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
     let destination = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name);
     let (file, created) = match OpenOptions::new()
@@ -1131,19 +1221,18 @@ fn reserve_ceiling_file(
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
-    let marker = ceiling_file_marker(&metadata);
+    let marker = mount_file_marker(&metadata);
     let owned = created
         || (metadata.is_file()
             && metadata.len() == 0
-            && ceiling_file_has_owner(marker_dir, &marker));
+            && marker_dir_has_owner(marker_dir, Some(marker.as_bytes()))?);
     if owned {
         Ok((
             marker.into_bytes(),
-            Some(CeilingFileLease {
+            Some(MountFileLease {
                 _parent: directory,
-                _file: file,
+                file,
                 destination,
-                identity: crate::bwrap::FileIdentity::from_metadata(&metadata),
             }),
         ))
     } else {
@@ -1181,24 +1270,35 @@ fn register_synthetic_mount_target(
     let marker_dir = synthetic_mount_marker_dir(target.path());
     fs::create_dir_all(&marker_dir)?;
     let mut target = target.clone();
-    let (contents, ceiling_file) =
-        if target.kind() == crate::bwrap::SyntheticMountTargetKind::CeilingFile {
-            reserve_ceiling_file(target.path(), &marker_dir)?
-        } else {
+    let mut marker = MountLeaseMarker::new(&marker_dir)?;
+    let reservation = match target.kind() {
+        crate::bwrap::SyntheticMountTargetKind::EmptyFile => {
+            reserve_mount_file(target.path(), &marker_dir)
+        }
+        crate::bwrap::SyntheticMountTargetKind::EmptyDirectory => {
             if target.preserves_pre_existing_path()
-                && synthetic_mount_marker_dir_has_active_synthetic_owner(&marker_dir)
+                && marker_dir_has_owner(&marker_dir, Some(SYNTHETIC_MOUNT_MARKER_SYNTHETIC))?
             {
                 target.mark_synthetic();
             }
-            (synthetic_mount_marker_contents(&target).to_vec(), None)
-        };
+            Ok((synthetic_mount_marker_contents(&target).to_vec(), None))
+        }
+    };
+    let (contents, file) = match reservation {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            fs::remove_file(marker.path)?;
+            return Err(error);
+        }
+    };
+    let write = marker.lock.write_all(&contents);
     let registration = SyntheticMountTargetRegistration {
         target,
-        marker_file: marker_dir.join(std::process::id().to_string()),
+        marker,
         marker_dir,
-        ceiling_file,
+        file,
     };
-    if let Err(error) = fs::write(&registration.marker_file, contents) {
+    if let Err(error) = write {
         cleanup_registered_targets(std::slice::from_ref(&registration));
         return Err(error);
     }
@@ -1222,8 +1322,7 @@ fn register_protected_create_targets(
                         marker_dir.display()
                     )
                 });
-                let marker_file = marker_dir.join(std::process::id().to_string());
-                fs::write(&marker_file, PROTECTED_CREATE_MARKER).unwrap_or_else(|err| {
+                let marker = MountLeaseMarker::new(&marker_dir).unwrap_or_else(|err| {
                     panic!(
                         "failed to register protected create target {}: {err}",
                         target.path().display()
@@ -1231,7 +1330,7 @@ fn register_protected_create_targets(
                 });
                 ProtectedCreateTargetRegistration {
                     target: target.clone(),
-                    marker_file,
+                    marker,
                     marker_dir,
                 }
             })
@@ -1247,67 +1346,41 @@ fn synthetic_mount_marker_contents(target: &crate::bwrap::SyntheticMountTarget) 
     }
 }
 
-fn synthetic_mount_marker_dir_has_active_synthetic_owner(marker_dir: &Path) -> bool {
-    synthetic_mount_marker_dir_has_active_process_matching(marker_dir, |path| {
-        match fs::read(path) {
-            Ok(contents) => contents == SYNTHETIC_MOUNT_MARKER_SYNTHETIC,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => panic!(
-                "failed to read synthetic bubblewrap mount marker {}: {err}",
-                path.display()
-            ),
-        }
-    })
-}
-
-fn synthetic_mount_marker_dir_has_active_process(marker_dir: &Path) -> bool {
-    synthetic_mount_marker_dir_has_active_process_matching(marker_dir, |_| true)
-}
-
-fn synthetic_mount_marker_dir_has_active_process_matching(
-    marker_dir: &Path,
-    matches_marker: impl Fn(&Path) -> bool,
-) -> bool {
-    let entries = match fs::read_dir(marker_dir) {
+/// Called under the registry lock. An unlocked marker survived an abnormal
+/// exit. Old numeric markers can delay cleanup but cannot establish identity.
+fn marker_dir_has_owner(directory: &Path, contents: Option<&[u8]>) -> std::io::Result<bool> {
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(err) => panic!(
-            "failed to read synthetic bubblewrap mount marker directory {}: {err}",
-            marker_dir.display()
-        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
     for entry in entries {
-        let entry = entry.unwrap_or_else(|err| {
-            panic!(
-                "failed to read synthetic bubblewrap mount marker in {}: {err}",
-                marker_dir.display()
-            )
-        });
-        let path = entry.path();
-        let Some(pid) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.parse::<libc::pid_t>().ok())
-        else {
-            continue;
-        };
-        if !process_is_active(pid) {
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => panic!(
-                    "failed to remove stale synthetic bubblewrap mount marker {}: {err}",
-                    path.display()
-                ),
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.as_bytes().starts_with(b"lease-") {
+            if contents.is_none() && name.as_bytes().iter().all(u8::is_ascii_digit) {
+                return Ok(true);
             }
             continue;
         }
-        let matches_marker = matches_marker(&path);
-        if matches_marker {
-            return true;
+        let path = entry.path();
+        let mut marker = File::open(&path)?;
+        match marker.try_lock() {
+            Ok(()) => fs::remove_file(path)?,
+            Err(fs::TryLockError::WouldBlock) => {
+                let Some(expected) = contents else {
+                    return Ok(true);
+                };
+                let mut bytes = Vec::new();
+                marker.read_to_end(&mut bytes)?;
+                if bytes == expected {
+                    return Ok(true);
+                }
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
         }
     }
-    false
+    Ok(false)
 }
 
 fn cleanup_synthetic_mount_targets(targets: &[SyntheticMountTargetRegistration]) {
@@ -1320,36 +1393,31 @@ fn cleanup_synthetic_mount_targets(targets: &[SyntheticMountTargetRegistration])
 // Called with the registry lock held, including during partial setup cleanup.
 fn cleanup_registered_targets(targets: &[SyntheticMountTargetRegistration]) {
     for target in targets.iter().rev() {
-        match fs::remove_file(&target.marker_file) {
+        match fs::remove_file(&target.marker.path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => panic!(
                 "failed to unregister synthetic bubblewrap mount target {}: {err}",
-                target.marker_file.display()
+                target.marker.path.display()
             ),
         }
     }
 
     for target in targets.iter().rev() {
-        if synthetic_mount_marker_dir_has_active_process(&target.marker_dir) {
-            continue;
-        }
-        if let Some(lease) = &target.ceiling_file {
-            if let Ok(metadata) = fs::symlink_metadata(&lease.destination)
-                && metadata.is_file()
-                && metadata.len() == 0
-                && crate::bwrap::FileIdentity::from_metadata(&metadata) == lease.identity
-            {
-                fs::remove_file(&lease.destination).unwrap_or_else(|error| {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        panic!(
-                            "failed to release temporary filesystem ceiling mountpoint: {}",
-                            error.kind()
-                        );
-                    }
-                });
+        match marker_dir_has_owner(&target.marker_dir, None) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!(
+                    "sandbox retained a temporary mountpoint: could not verify its leases: {}",
+                    error.kind()
+                );
+                continue;
             }
-        } else if target.target.kind() != crate::bwrap::SyntheticMountTargetKind::CeilingFile {
+        }
+        if let Some(lease) = &target.file {
+            lease.retire(&target.marker.path);
+        } else if target.target.kind() == crate::bwrap::SyntheticMountTargetKind::EmptyDirectory {
             remove_synthetic_mount_target(&target.target);
         }
         match fs::remove_dir(&target.marker_dir) {
@@ -1370,7 +1438,7 @@ fn cleanup_protected_create_targets(targets: &[ProtectedCreateTargetRegistration
     }
     with_synthetic_mount_registry_lock(|| {
         for target in targets.iter().rev() {
-            match fs::remove_file(&target.marker_file) {
+            match fs::remove_file(&target.marker.path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => panic!(
@@ -1503,40 +1571,23 @@ fn remove_synthetic_mount_target(target: &crate::bwrap::SyntheticMountTarget) {
     if !target.should_remove_after_bwrap(&metadata) {
         return;
     }
-    match target.kind() {
-        crate::bwrap::SyntheticMountTargetKind::CeilingFile
-        | crate::bwrap::SyntheticMountTargetKind::EmptyFile => match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => panic!(
-                "failed to remove synthetic bubblewrap mount target {}: {err}",
-                path.display()
-            ),
-        },
-        crate::bwrap::SyntheticMountTargetKind::EmptyDirectory => match fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-            Err(err) => panic!(
-                "failed to remove synthetic bubblewrap mount target {}: {err}",
-                path.display()
-            ),
-        },
+    match fs::remove_dir(path) {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) => {}
+        Err(err) => panic!(
+            "failed to remove synthetic bubblewrap mount directory {}: {err}",
+            path.display()
+        ),
     }
-}
-
-fn process_is_active(pid: libc::pid_t) -> bool {
-    let result = unsafe { libc::kill(pid, 0) };
-    if result == 0 {
-        return true;
-    }
-    let err = std::io::Error::last_os_error();
-    !matches!(err.raw_os_error(), Some(libc::ESRCH))
 }
 
 fn with_synthetic_mount_registry_lock<T>(f: impl FnOnce() -> T) -> T {
     let registry_root = &MountRegistry::current().shared;
-    create_synthetic_mount_registry(registry_root).unwrap_or_else(|err| {
+    open_mount_registry(registry_root).unwrap_or_else(|err| {
         panic!(
             "failed to create synthetic bubblewrap mount registry {}: {err}",
             registry_root.display()
@@ -1584,6 +1635,7 @@ fn synthetic_mount_marker_dir(path: &Path) -> PathBuf {
 pub(crate) struct MountRegistry {
     pub(crate) shared: PathBuf,
     launcher: PathBuf,
+    alternate: Option<PathBuf>,
 }
 
 impl MountRegistry {
@@ -1614,34 +1666,80 @@ impl MountRegistry {
             let shared = system
                 .canonicalize()
                 .unwrap_or_else(|_| system.to_owned())
-                .join(name);
-            MountRegistry { shared, launcher }
+                .join(&name);
+            // Only a different, system-owned filesystem can extend cleanup.
+            // Keep a separate staging directory there; all locks stay in /tmp.
+            let alt = Path::new("/var/tmp");
+            let alternate = fs::symlink_metadata(alt)
+                .ok()
+                .filter(|metadata| {
+                    metadata.is_dir()
+                        && metadata.uid() == 0
+                        && (metadata.mode() & 0o022 == 0 || metadata.mode() & libc::S_ISVTX != 0)
+                        && rustix::fs::accessat(
+                            rustix::fs::CWD,
+                            alt,
+                            rustix::fs::Access::WRITE_OK,
+                            rustix::fs::AtFlags::EACCESS,
+                        )
+                        .is_ok()
+                        && fs::metadata(system).is_ok_and(|primary| primary.dev() != metadata.dev())
+                })
+                .and_then(|_| alt.canonicalize().ok())
+                .map(|path| path.join(name));
+            MountRegistry {
+                shared,
+                launcher,
+                alternate,
+            }
         })
+    }
+
+    pub(crate) fn reserve(&self, path: &Path) -> std::io::Result<()> {
+        match open_mount_registry(path) {
+            Ok(_) => Ok(()),
+            // An unsuitable alternate can still be mounted read-only without
+            // using it for cleanup. Never leave its name inside a writable bind.
+            Err(_)
+                if self.alternate.as_deref() == Some(path)
+                    && path != self.launcher
+                    && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() || m.is_file()) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn reserved_paths(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.shared.as_path())
             .chain((self.launcher != self.shared).then_some(self.launcher.as_path()))
+            .chain(
+                self.alternate
+                    .as_deref()
+                    .filter(|path| *path != self.launcher),
+            )
     }
 }
 
-pub(crate) fn create_synthetic_mount_registry(root: &Path) -> std::io::Result<()> {
+fn open_mount_registry(root: &Path) -> std::io::Result<File> {
     match fs::DirBuilder::new().mode(0o700).create(root) {
         Ok(()) => (),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error),
     }
-    let metadata = fs::symlink_metadata(root)?;
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o022 != 0
-    {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    let metadata = directory.metadata()?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "synthetic mount registry must be a directory owned and writable only by the effective user",
         ));
     }
-    Ok(())
+    Ok(directory)
 }
 
 fn hash_path(path: &Path) -> u64 {

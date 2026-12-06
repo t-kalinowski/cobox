@@ -114,6 +114,47 @@ fn ordinary_and_capped_launches_share_a_missing_file_prefix() {
     }
 }
 
+#[test]
+fn ordinary_launch_retires_files_on_the_system_temporary_filesystems() {
+    use std::os::unix::fs::MetadataExt;
+    let primary = std::fs::metadata("/tmp").unwrap().dev();
+    let secondary = std::fs::symlink_metadata("/var/tmp")
+        .ok()
+        .filter(|m| {
+            m.is_dir() && m.uid() == 0 && (m.mode() & 0o022 == 0 || m.mode() & libc::S_ISVTX != 0)
+        })
+        .map(|m| m.dev());
+    for location in ["/tmp", "/var/tmp", "/dev/shm"] {
+        let Ok(workspace) = tempfile::tempdir_in(location) else {
+            continue;
+        };
+        let device = workspace.path().metadata().unwrap().dev();
+        let protected = workspace.path().join("future");
+        let mut value = request(&["/bin/true"]);
+        value["filesystem"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!({"path":{"type":"path","path":workspace.path()},"access":"write"}),
+                json!({"path":{"type":"path","path":protected.join("record")},"access":"read"}),
+            ]);
+        let output = run(frame(&value), &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        if device == primary || secondary == Some(device) {
+            assert!(output.stderr.is_empty(), "{output:?}");
+            assert!(!protected.exists());
+        } else {
+            assert_eq!(
+                std::str::from_utf8(&output.stderr).unwrap(),
+                "sandbox retained a temporary mountpoint: no protected same-mount cleanup location was available\n"
+            );
+            assert!(protected.is_file());
+            assert_eq!(std::fs::metadata(protected).unwrap().len(), 0);
+        }
+    }
+}
+
 fn start_ready(root: &Path, launcher_temp: &Path, request: &Value) -> std::process::Child {
     let (mut child, mut bootstrap) = spawn(
         runner(root)
